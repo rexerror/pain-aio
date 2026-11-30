@@ -473,10 +473,19 @@ class MusePainEngine {
       const renewed = await renewSessionHttp(account.cookies, account.cookies_exp, true);
       if (renewed.cookies) account.cookies = { ...(account.cookies || {}), ...renewed.cookies };
       if (renewed.cookies_exp) account.cookies_exp = { ...(account.cookies_exp || {}), ...renewed.cookies_exp };
+      if (account.quotaStatus === "token_expired") {
+        account.quotaStatus = "ok";
+        account.quotaMessage = null;
+      }
       this.accountLastRenewTs.set(key, Date.now());
       this._saveAccounts();
-    } catch {
-      // Never mark account as logged_out during concurrent background renew!
+    } catch (err) {
+      if (err && err.isAuthError) {
+        account.quotaStatus = "token_expired";
+        account.quotaMessage = "Hết hạn Token (Cần đăng nhập lại)";
+        account.lastLoginStatus = "logged_out";
+        this._saveAccounts();
+      }
     } finally {
       release();
     }
@@ -589,6 +598,10 @@ class MusePainEngine {
         createdAt: a.createdAt || new Date().toISOString(),
         updatedAt: a.updatedAt || new Date().toISOString(),
         lastLoginStatus: a.lastLoginStatus || "logged_out",
+        quotaStatus: a.quotaStatus || "ok",
+        quotaMessage: a.quotaMessage || null,
+        quotaExhaustedAt: a.quotaExhaustedAt || null,
+        successCount: Number(a.successCount) || 0,
         cookies: a.cookies || {},
         cookies_exp: a.cookies_exp || {}
       };
@@ -613,10 +626,46 @@ class MusePainEngine {
   }
 
   listPublicAccounts() {
-    return this.accounts.map(({ cookies, cookies_exp, ...pub }) => ({
-      ...pub,
-      provider: "muse"
-    }));
+    const nowMs = Date.now();
+    return this.accounts.map(({ cookies, cookies_exp, ...pub }) => {
+      let quotaStatus = pub.quotaStatus || "ok";
+      let quotaMessage = pub.quotaMessage || null;
+
+      // Auto-clear quota_exhausted after 12 hours
+      if (
+        quotaStatus === "quota_exhausted" &&
+        pub.quotaExhaustedAt &&
+        nowMs - Date.parse(pub.quotaExhaustedAt) > 12 * 3600 * 1000
+      ) {
+        quotaStatus = "ok";
+        quotaMessage = null;
+      }
+
+      // Check if hatch_sess cookie expiration timestamp has passed
+      const sessExpSec = Number(cookies_exp?.hatch_sess) || 0;
+      const hasSessCookie = !!(cookies && cookies.hatch_sess);
+      if (pub.lastLoginStatus === "logged_in" && !hasSessCookie) {
+        quotaStatus = "token_expired";
+        quotaMessage = "Thiếu Token phiên đăng nhập";
+      } else if (sessExpSec > 0 && sessExpSec * 1000 < nowMs) {
+        quotaStatus = "token_expired";
+        quotaMessage = "Token đã hết hạn — Cần đăng nhập lại";
+      }
+
+      const cooldownUntil = this.accountQuotaCooldownUntil.get(pub.id) || 0;
+      if (cooldownUntil > nowMs && quotaStatus === "ok") {
+        quotaStatus = "quota_exhausted";
+        quotaMessage = quotaMessage || "Hết lượt tạo video (Hết Quota)";
+      }
+
+      return {
+        ...pub,
+        provider: "muse",
+        quotaStatus,
+        quotaMessage,
+        activeTaskCount: this.accountActiveCounts.get(pub.id) || 0
+      };
+    });
   }
 
   getAccount(id) {
@@ -851,6 +900,10 @@ class MusePainEngine {
             if (sessionInfo.cookies_exp) acc.cookies_exp = sessionInfo.cookies_exp;
           } catch {}
           acc.lastLoginStatus = "logged_in";
+          acc.quotaStatus = "ok";
+          acc.quotaMessage = null;
+          acc.quotaExhaustedAt = null;
+          this.accountQuotaCooldownUntil.delete(acc.id);
           acc.updatedAt = new Date().toISOString();
           this._saveAccounts();
           return "logged_in";
@@ -890,6 +943,10 @@ class MusePainEngine {
           acc.cookies = { ...(acc.cookies || {}), ...cookies };
           acc.cookies_exp = { ...(acc.cookies_exp || {}), ...cookies_exp };
           acc.lastLoginStatus = "logged_in";
+          acc.quotaStatus = "ok";
+          acc.quotaMessage = null;
+          acc.quotaExhaustedAt = null;
+          this.accountQuotaCooldownUntil.delete(acc.id);
           acc.updatedAt = new Date().toISOString();
           this._saveAccounts();
         }
@@ -1913,11 +1970,18 @@ class MusePainEngine {
     }
     const now = Date.now();
 
-    // Prioritize accounts not currently in quota cooldown, sorted by active task count
+    // Prioritize accounts not currently in quota cooldown or marked exhausted, sorted by active task count
+    const getQuotaPenalty = (acc) => {
+      if (acc.quotaStatus === "token_expired") return 3;
+      if (acc.quotaStatus === "quota_exhausted") return 2;
+      if ((this.accountQuotaCooldownUntil.get(acc.id) || 0) > now) return 1;
+      return 0;
+    };
+
     rotated.sort((a, b) => {
-      const aCool = (this.accountQuotaCooldownUntil.get(a.id) || 0) > now ? 1 : 0;
-      const bCool = (this.accountQuotaCooldownUntil.get(b.id) || 0) > now ? 1 : 0;
-      if (aCool !== bCool) return aCool - bCool;
+      const aPen = getQuotaPenalty(a);
+      const bPen = getQuotaPenalty(b);
+      if (aPen !== bPen) return aPen - bPen;
       const aAct = this.accountActiveCounts.get(a.id) || 0;
       const bAct = this.accountActiveCounts.get(b.id) || 0;
       return aAct - bAct;
@@ -1925,9 +1989,7 @@ class MusePainEngine {
 
     const remaining = pool.filter((a) => !rotated.some((r) => r.id === a.id));
     remaining.sort((a, b) => {
-      const aCool = (this.accountQuotaCooldownUntil.get(a.id) || 0) > now ? 1 : 0;
-      const bCool = (this.accountQuotaCooldownUntil.get(b.id) || 0) > now ? 1 : 0;
-      return aCool - bCool;
+      return getQuotaPenalty(a) - getQuotaPenalty(b);
     });
     return [...rotated, ...remaining];
   }
@@ -2077,6 +2139,13 @@ class MusePainEngine {
         });
 
         this.accountQuotaCooldownUntil.delete(account.id);
+        if (account.quotaStatus !== "ok" || account.quotaMessage) {
+          account.quotaStatus = "ok";
+          account.quotaMessage = null;
+          account.quotaExhaustedAt = null;
+        }
+        account.successCount = (Number(account.successCount) || 0) + 1;
+        this._saveAccounts();
 
         const imageFilenames = [
           ...(Array.isArray(referenceImages) ? referenceImages.map((x) => x?.filename).filter(Boolean) : []),
@@ -2125,7 +2194,16 @@ class MusePainEngine {
         if (err.isQuotaError || err.isAuthError) {
           quotaExhaustedAccountIds.add(account.id);
           if (err.isQuotaError) {
-            this.accountQuotaCooldownUntil.set(account.id, Date.now() + 5 * 60 * 1000);
+            this.accountQuotaCooldownUntil.set(account.id, Date.now() + 15 * 60 * 1000);
+            account.quotaStatus = "quota_exhausted";
+            account.quotaMessage = err.message || "Hết lượt tạo video (Hết Quota)";
+            account.quotaExhaustedAt = new Date().toISOString();
+            this._saveAccounts();
+          } else if (err.isAuthError) {
+            account.quotaStatus = "token_expired";
+            account.quotaMessage = err.message || "Hết hạn Token — Cần đăng nhập lại";
+            account.lastLoginStatus = "logged_out";
+            this._saveAccounts();
           }
         }
 
@@ -2205,6 +2283,40 @@ class MusePainEngine {
           acc.lastLoginStatus = "logged_out";
           this._saveAccounts();
         }
+        return res.json({ ok: true, account: acc, accounts: this.listPublicAccounts() });
+      } catch (err) {
+        return res.status(500).json({ error: err.message });
+      }
+    });
+
+    // 3b. Handle POST /__browser/accounts/reset-all-quota and /__browser/accounts/:id/reset-quota
+    app.post("/__browser/accounts/reset-all-quota", (req, res) => {
+      try {
+        for (const acc of this.accounts) {
+          this.accountQuotaCooldownUntil.delete(acc.id);
+          if (acc.lastLoginStatus === "logged_in" || acc.quotaStatus === "quota_exhausted") {
+            acc.quotaStatus = "ok";
+            acc.quotaMessage = null;
+            acc.quotaExhaustedAt = null;
+          }
+        }
+        this._saveAccounts();
+        return res.json({ ok: true, accounts: this.listPublicAccounts() });
+      } catch (err) {
+        return res.status(500).json({ error: err.message });
+      }
+    });
+
+    app.post("/__browser/accounts/:id/reset-quota", (req, res, next) => {
+      if (!String(req.params.id).startsWith("muse_")) return next();
+      try {
+        const acc = this.getAccount(req.params.id);
+        if (!acc) return res.status(404).json({ error: "Account not found" });
+        this.accountQuotaCooldownUntil.delete(acc.id);
+        acc.quotaStatus = "ok";
+        acc.quotaMessage = null;
+        acc.quotaExhaustedAt = null;
+        this._saveAccounts();
         return res.json({ ok: true, account: acc, accounts: this.listPublicAccounts() });
       } catch (err) {
         return res.status(500).json({ error: err.message });
