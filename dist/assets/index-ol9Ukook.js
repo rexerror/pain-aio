@@ -333,9 +333,13 @@ async function _dispatchMuseTaskAndWait(session, idx, targetMode) {
   const totalBatches = Math.max(1, Math.ceil(list.length / batchSize));
   const itemBatchNum = Math.floor(idx / batchSize) + 1;
 
-  const loggedAccs = (session.state.museAccounts || []).filter((a) => a.lastLoginStatus === 'logged_in');
+  const loggedAccs = (session.state.museAccounts || []).filter(
+    (a) => a.lastLoginStatus === 'logged_in' && a.quotaStatus !== 'token_expired'
+  );
   const selectedPool = loggedAccs.filter((a) => (session.state.selectedAccountIds || []).includes(a.id));
-  const activePool = selectedPool.length > 0 ? selectedPool : loggedAccs;
+  const basePool = selectedPool.length > 0 ? selectedPool : loggedAccs;
+  const healthyPool = basePool.filter((a) => a.quotaStatus !== 'quota_exhausted');
+  const activePool = healthyPool.length > 0 ? healthyPool : basePool;
   const nextRetryCount =
     item.status === 'failed' || item.status === 'completed'
       ? (Number(item.retryCount) || 0) + 1
@@ -758,12 +762,32 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
     return () => clearInterval(t);
   }, [museAccounts, refreshStudioInfo, session]);
 
-  // Active pool of logged-in selected accounts
+  // Active pool of logged-in selected accounts (prioritizing accounts that still have quota)
   const activeAccountPool = (0, W['useMemo'])(() => {
-    const logged = museAccounts.filter((a) => a.lastLoginStatus === 'logged_in');
+    const logged = museAccounts.filter((a) => a.lastLoginStatus === 'logged_in' && a.quotaStatus !== 'token_expired');
     const selected = logged.filter((a) => selectedAccountIds.includes(a.id));
-    return selected.length > 0 ? selected : logged;
+    const base = selected.length > 0 ? selected : logged;
+    const healthy = base.filter((a) => a.quotaStatus !== 'quota_exhausted');
+    return healthy.length > 0 ? healthy : base;
   }, [museAccounts, selectedAccountIds]);
+
+  const accountQuotaSummary = (0, W['useMemo'])(() => {
+    let okCount = 0;
+    let quotaExhaustedCount = 0;
+    let tokenExpiredCount = 0;
+    for (const acc of museAccounts) {
+      if (acc.quotaStatus === 'token_expired') {
+        tokenExpiredCount++;
+      } else if (acc.lastLoginStatus === 'logged_in') {
+        if (acc.quotaStatus === 'quota_exhausted') {
+          quotaExhaustedCount++;
+        } else {
+          okCount++;
+        }
+      }
+    }
+    return { okCount, quotaExhaustedCount, tokenExpiredCount };
+  }, [museAccounts]);
 
   const getAssignedAccountForScene = (0, W['useCallback'])(
     (sceneIdx) => {
@@ -1392,6 +1416,40 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
       vo('Lỗi mở trình duyệt', err.message);
     } finally {
       setBusyAccountKey('');
+    }
+  };
+
+  const handleResetAccountQuota = async (accId, accName) => {
+    try {
+      const r = await fetch(_0x394185('/__browser/accounts/' + encodeURIComponent(accId) + '/reset-quota'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      if (r.ok) {
+        session.appendLog('↻ Đã đặt lại trạng thái còn lượt cho tài khoản ' + (accName || accId) + '.');
+        _o('Đã reset trạng thái tài khoản', 'Tài khoản ' + (accName || accId) + ' đã được đánh dấu Còn lượt tạo video.');
+        await refreshStudioInfo();
+      }
+    } catch (err) {
+      vo('Lỗi reset hạn mức', err.message);
+    }
+  };
+
+  const handleResetAllQuota = async () => {
+    try {
+      const r = await fetch(_0x394185('/__browser/accounts/reset-all-quota'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      if (r.ok) {
+        session.appendLog('↻ Đã đặt lại trạng thái còn lượt cho tất cả tài khoản Muse-Pain.');
+        _o('Đã reset hạn mức tất cả TK', 'Tất cả tài khoản đã đăng nhập được đặt lại trạng thái Còn lượt.');
+        await refreshStudioInfo();
+      }
+    } catch (err) {
+      vo('Lỗi reset hạn mức', err.message);
     }
   };
 
@@ -2124,10 +2182,10 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
             },
             h(
               'div',
-              { className: 'flex items-center justify-between' },
+              { className: 'flex flex-wrap items-center justify-between gap-1.5' },
               h(
                 'div',
-                { className: 'flex items-center gap-1.5' },
+                { className: 'flex flex-wrap items-center gap-1.5' },
                 h(
                   'span',
                   { className: 'text-[11px] font-bold uppercase tracking-wider text-foreground' },
@@ -2138,20 +2196,46 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                   {
                     className: K(
                       'rounded px-1.5 py-0.5 text-[10px] font-bold border',
-                      activeAccountPool.length > 0
+                      accountQuotaSummary.okCount > 0
                         ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
                         : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
                     )
                   },
-                  isBusy
-                    ? 'Đang khóa · ' + activeAccountPool.length + ' TK'
-                    : 'Đang dùng ' + activeAccountPool.length + ' TK'
-                )
+                  'Còn lượt: ' + accountQuotaSummary.okCount + ' TK'
+                ),
+                accountQuotaSummary.quotaExhaustedCount > 0 &&
+                  h(
+                    'span',
+                    {
+                      className: 'rounded px-1.5 py-0.5 text-[10px] font-bold border border-rose-500/40 bg-rose-500/15 text-rose-400'
+                    },
+                    '⛔ Hết lượt: ' + accountQuotaSummary.quotaExhaustedCount
+                  ),
+                accountQuotaSummary.tokenExpiredCount > 0 &&
+                  h(
+                    'span',
+                    {
+                      className: 'rounded px-1.5 py-0.5 text-[10px] font-bold border border-amber-500/40 bg-amber-500/15 text-amber-400'
+                    },
+                    '⚠️ Hết Token: ' + accountQuotaSummary.tokenExpiredCount
+                  )
               ),
-              !isBusy &&
-                h(
-                  'div',
-                  { className: 'flex items-center gap-1' },
+              h(
+                'div',
+                { className: 'flex items-center gap-1' },
+                (accountQuotaSummary.quotaExhaustedCount > 0 || accountQuotaSummary.tokenExpiredCount > 0) &&
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: handleResetAllQuota,
+                      title: 'Đặt lại trạng thái Còn lượt cho tất cả tài khoản',
+                      className:
+                        'rounded-control border border-rose-500/35 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold transition-colors'
+                    },
+                    '↻ Reset lượt'
+                  ),
+                !isBusy &&
                   h(
                     'button',
                     {
@@ -2163,24 +2247,25 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                     },
                     '+ Thêm TK'
                   ),
+                !isBusy &&
                   (0, G['jsx'])(_0x359ff3, {
                     to: '/account',
                     className:
                       'rounded-control border border-border bg-surface-elevated hover:bg-accent px-2 py-0.5 text-[11px] font-bold transition-colors',
                     children: 'Quản lý'
                   })
-                )
+              )
             ),
             h(
               'p',
               { className: 'text-[10px] text-muted-foreground leading-snug' },
               isBusy
-                ? 'Đang trong tiến trình tạo video — danh sách tài khoản đã được khóa cố định để đảm bảo chia tải ổn định.'
-                : 'Tích chọn các tài khoản Muse-Pain để chia đều các cảnh trong Lô (TK hết quota tự động chuyển sang TK kế tiếp):'
+                ? 'Đang trong tiến trình tạo video — tài khoản nào hết lượt hoặc hết token sẽ hiển thị cảnh báo đỏ ngay bên dưới và tự chuyển sang TK kế tiếp.'
+                : 'Tích chọn các tài khoản Muse-Pain để chia tải (hiển thị trực tiếp trạng thái Còn lượt / Hết lượt tạo video / Hết hạn Token):'
             ),
             h(
               'div',
-              { className: 'max-h-36 overflow-y-auto space-y-1.5 pr-0.5' },
+              { className: 'max-h-44 overflow-y-auto space-y-1.5 pr-0.5' },
               museAccounts.length === 0
                 ? h(
                     'div',
@@ -2190,19 +2275,29 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                 : museAccounts.map((acc) => {
                     const isLogged = acc.lastLoginStatus === 'logged_in';
                     const isChecking = acc.lastLoginStatus === 'checking';
+                    const isTokenExpired = acc.quotaStatus === 'token_expired';
+                    const isQuotaExhausted = isLogged && acc.quotaStatus === 'quota_exhausted';
+                    const isHealthy = isLogged && !isTokenExpired && !isQuotaExhausted;
+                    const activeTasks = Number(acc.activeTaskCount) || 0;
+                    const successVidCount = Number(acc.successCount) || 0;
                     const isChecked = selectedAccountIds.includes(acc.id);
                     const checkboxDisabled = isBusy || !isLogged;
                     return h(
                       'div',
                       {
                         key: acc.id,
+                        title: acc.quotaMessage || (acc.email ? 'Email: ' + acc.email : acc.name),
                         className: K(
-                          'flex items-center justify-between gap-2 rounded-control border px-2.5 py-1.5 text-[11px]',
-                          isLogged && isChecked
-                            ? 'border-primary/40 bg-background/80'
-                            : isLogged
-                              ? 'border-border bg-background/50'
-                              : 'border-border/60 bg-background/30',
+                          'flex items-center justify-between gap-2 rounded-control border px-2.5 py-1.5 text-[11px] transition-colors',
+                          isTokenExpired
+                            ? 'border-amber-500/45 bg-amber-500/10'
+                            : isQuotaExhausted
+                              ? 'border-rose-500/45 bg-rose-500/10'
+                              : isHealthy && isChecked
+                                ? 'border-emerald-500/35 bg-emerald-500/5'
+                                : isLogged
+                                  ? 'border-border bg-background/50'
+                                  : 'border-border/60 bg-background/30',
                           isBusy && 'cursor-not-allowed'
                         )
                       },
@@ -2210,7 +2305,7 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                         'label',
                         {
                           className: K(
-                            'flex items-center gap-2 min-w-0 flex-1',
+                            'flex items-center gap-1.5 min-w-0 flex-1',
                             checkboxDisabled ? 'cursor-not-allowed' : 'cursor-pointer'
                           )
                         },
@@ -2231,26 +2326,119 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                         h('span', {
                           className: K(
                             'h-2 w-2 rounded-full shrink-0',
-                            isLogged ? 'bg-emerald-500' : isChecking ? 'bg-amber-400 animate-pulse' : 'bg-zinc-500'
+                            isTokenExpired
+                              ? 'bg-amber-500 animate-pulse'
+                              : isQuotaExhausted
+                                ? 'bg-rose-500'
+                                : activeTasks > 0
+                                  ? 'bg-sky-400 animate-ping'
+                                  : isLogged
+                                    ? 'bg-emerald-500'
+                                    : isChecking
+                                      ? 'bg-amber-400 animate-pulse'
+                                      : 'bg-zinc-500'
                           )
                         }),
-                        h('span', { className: 'font-bold truncate text-foreground' }, acc.name),
                         h(
-                          'span',
-                          { className: 'text-[10px] text-muted-foreground shrink-0' },
-                          isLogged ? (isChecked ? 'Đang bật' : 'Đã login') : isChecking ? 'Chờ login...' : 'Chưa login'
-                        )
+                          'div',
+                          { className: 'flex flex-col min-w-0 flex-1' },
+                          h(
+                            'div',
+                            { className: 'flex items-center gap-1.5 min-w-0' },
+                            h('span', { className: 'font-bold truncate text-foreground' }, acc.name),
+                            successVidCount > 0 &&
+                              h(
+                                'span',
+                                { className: 'text-[9px] font-mono text-muted-foreground shrink-0' },
+                                '(' + successVidCount + ' vid)'
+                              )
+                          ),
+                          (isQuotaExhausted || isTokenExpired) &&
+                            acc.quotaMessage &&
+                            h(
+                              'span',
+                              {
+                                className: K(
+                                  'text-[9px] truncate',
+                                  isTokenExpired ? 'text-amber-300/90' : 'text-rose-300/90'
+                                )
+                              },
+                              acc.quotaMessage
+                            )
+                        ),
+                        isTokenExpired
+                          ? h(
+                              'span',
+                              {
+                                className:
+                                  'rounded px-1.5 py-0.5 text-[9.5px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0'
+                              },
+                              '⚠️ Hết Token'
+                            )
+                          : isQuotaExhausted
+                            ? h(
+                                'span',
+                                {
+                                  className:
+                                    'rounded px-1.5 py-0.5 text-[9.5px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 shrink-0'
+                                },
+                                '⛔ Hết lượt video'
+                              )
+                            : isHealthy
+                              ? activeTasks > 0
+                                ? h(
+                                    'span',
+                                    {
+                                      className:
+                                        'rounded px-1.5 py-0.5 text-[9.5px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40 shrink-0'
+                                    },
+                                    '⚡ Đang tạo (' + activeTasks + ')'
+                                  )
+                                : h(
+                                    'span',
+                                    {
+                                      className:
+                                        'rounded px-1.5 py-0.5 text-[9.5px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 shrink-0'
+                                    },
+                                    '✓ Còn lượt'
+                                  )
+                              : h(
+                                  'span',
+                                  { className: 'text-[10px] text-muted-foreground shrink-0' },
+                                  isChecking ? 'Chờ login...' : 'Chưa login'
+                                )
                       ),
                       h(
-                        'button',
-                        {
-                          type: 'button',
-                          disabled: isBusy || busyAccountKey === acc.id,
-                          onClick: () => handleOpenMuseLogin(acc.id),
-                          className:
-                            'rounded border border-border bg-surface-elevated hover:bg-accent disabled:opacity-40 disabled:cursor-not-allowed px-2 py-0.5 text-[10px] font-bold shrink-0 transition-colors'
-                        },
-                        isLogged ? 'Mở Chrome' : 'Đăng nhập'
+                        'div',
+                        { className: 'flex items-center gap-1 shrink-0' },
+                        (isQuotaExhausted || isTokenExpired) &&
+                          isLogged &&
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              title: 'Đặt lại trạng thái Còn lượt cho tài khoản này',
+                              onClick: () => handleResetAccountQuota(acc.id, acc.name),
+                              className:
+                                'rounded border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 px-1.5 py-0.5 text-[10px] font-bold transition-colors'
+                            },
+                            '↻'
+                          ),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            disabled: isBusy || busyAccountKey === acc.id,
+                            onClick: () => handleOpenMuseLogin(acc.id),
+                            className: K(
+                              'rounded border px-2 py-0.5 text-[10px] font-bold shrink-0 transition-colors disabled:opacity-40 disabled:cursor-not-allowed',
+                              isTokenExpired || !isLogged
+                                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                                : 'border-border bg-surface-elevated hover:bg-accent'
+                            )
+                          },
+                          isTokenExpired ? 'ĐN lại' : isLogged ? 'Mở Chrome' : 'Đăng nhập'
+                        )
                       )
                     );
                   })
