@@ -308,11 +308,26 @@ function _startMuseSessionBackgroundSync(session) {
       const nextI2v = syncList(session.state.i2vItems, 'i2v');
       const nextT2v = syncList(session.state.t2vItems, 't2v');
 
+      let nextAccs = session.state.museAccounts;
+      if (Array.isArray(d.museAccounts)) {
+        const curSig = (session.state.museAccounts || [])
+          .map((a) => [a.id, a.lastLoginStatus, a.quotaStatus, a.quotaMessage, a.activeTaskCount, a.successCount].join(':'))
+          .join('|');
+        const newSig = d.museAccounts
+          .map((a) => [a.id, a.lastLoginStatus, a.quotaStatus, a.quotaMessage, a.activeTaskCount, a.successCount].join(':'))
+          .join('|');
+        if (curSig !== newSig) {
+          nextAccs = d.museAccounts;
+          changed = true;
+        }
+      }
+
       if (changed) {
         session.state = {
           ...session.state,
           i2vItems: nextI2v,
-          t2vItems: nextT2v
+          t2vItems: nextT2v,
+          museAccounts: nextAccs
         };
         session.notify();
       }
@@ -1187,6 +1202,17 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
       let didAutoRetryPass = false;
       try {
         while (session.state.autoRunning) {
+          const allLogged = (session.state.museAccounts || []).filter((a) => a.lastLoginStatus === 'logged_in');
+          const selIds = session.state.selectedAccountIds || [];
+          const poolToCheck = allLogged.filter((a) => selIds.includes(a.id));
+          const effPool = poolToCheck.length > 0 ? poolToCheck : allLogged;
+          const anyHealthy = effPool.some((a) => a.quotaStatus !== 'quota_exhausted' && a.quotaStatus !== 'token_expired');
+          if (effPool.length > 0 && !anyHealthy) {
+            session.setState({ autoRunning: false, activeRunningBatchNum: 0 });
+            session.appendLog('⛔ Tất cả tài khoản Muse-Pain đang chọn đều đã hết lượt tạo video (Hết Quota). Đã tự động dừng tiến trình!');
+            vo('Tất cả tài khoản đã hết lượt', 'Toàn bộ tài khoản Muse-Pain đang chọn đã chạm giới hạn lượt tạo video.');
+            break;
+          }
           const curList = activeMode === 'i2v' ? session.state.i2vItems : session.state.t2vItems;
           const bSize = session.state.batchSize || 6;
           const totalB = Math.max(1, Math.ceil(curList.length / bSize));
