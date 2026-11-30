@@ -2022,19 +2022,27 @@ class MusePainEngine {
       return 0;
     };
 
-    rotated.sort((a, b) => {
+    const compareAccounts = (a, b) => {
       const aPen = getQuotaPenalty(a);
       const bPen = getQuotaPenalty(b);
       if (aPen !== bPen) return aPen - bPen;
       const aAct = this.accountActiveCounts.get(a.id) || 0;
       const bAct = this.accountActiveCounts.get(b.id) || 0;
       return aAct - bAct;
-    });
+    };
+
+    // If a specific account was assigned 1-to-1 for this prompt and is healthy, lock it as primary (#0)
+    // and sort the rest as fallback candidates by least active load
+    if (preferredAccountId && rotated.length > 0 && rotated[0].id === preferredAccountId && getQuotaPenalty(rotated[0]) === 0) {
+      const primary = rotated[0];
+      const fallbacks = rotated.slice(1).sort(compareAccounts);
+      rotated = [primary, ...fallbacks];
+    } else {
+      rotated.sort(compareAccounts);
+    }
 
     const remaining = pool.filter((a) => !rotated.some((r) => r.id === a.id));
-    remaining.sort((a, b) => {
-      return getQuotaPenalty(a) - getQuotaPenalty(b);
-    });
+    remaining.sort(compareAccounts);
     return [...rotated, ...remaining];
   }
 
