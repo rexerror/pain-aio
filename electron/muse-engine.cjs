@@ -74,7 +74,8 @@ const ESSENTIAL_COOKIES = ["hatch_sess", "hatch_native_auth_device"];
 
 const QUOTA_EXHAUSTED_RE = new RegExp(
   "video_daily_budget_exhausted|image_daily_budget_exhausted|daily_budget_exhausted|budget_exhausted" +
-  "|out\\s+of\\s+credits|token\\s+limit|daily\\s+limit\\s+reached|reached.*24[\\s\\-]*hour.*limit" +
+  "|reached\\s+your\\s+usage\\s+limit|usage\\s+limit|get\\s+more\\s+muse\\s+tokens|weekly\\s+usage\\s+will\\s+reset|upgrade\\s+now\\s+or\\s+invite\\s+friends" +
+  "|out\\s+of\\s+credits|out\\s+of\\s+(?:muse\\s+)?tokens|insufficient\\s+(?:muse\\s+)?tokens|no\\s+more\\s+(?:muse\\s+)?tokens|token\\s+limit|daily\\s+limit\\s+reached|reached.*24[\\s\\-]*hour.*limit" +
   "|额度不足|积分不足|额度已用完|额度已经用完|日额度.*用完|视频日额度|生成上限|达到上限|过去\\s*24\\s*小时.*上限" +
   "|hết\\s+hạn\\s+mức|chạm\\s+giới\\s+hạn|vượt\\s+hạn\\s+mức|đạt\\s+giới\\s+hạn|chưa\\s+được\\s+reset|chưa\\s+tới\\s+giờ\\s+reset" +
   "|hạn\\s+mức\\s+video.*hết|giới\\s+hạn\\s+(?:tạo\\s+)?video\\s+trong\\s+24|hết\\s+lượt\\s+tạo|không\\s+reset\\s+được\\s+hạn\\s+mức",
@@ -769,8 +770,20 @@ class MusePainEngine {
     try {
       await client.send("Network.clearBrowserCookies").catch(() => {});
       const nowSec = Math.floor(Date.now() / 1000);
-      for (const [name, value] of Object.entries(cookies)) {
-        if (!value) continue;
+      for (const [name, rawValue] of Object.entries(cookies)) {
+        if (!rawValue) continue;
+        let value = String(rawValue);
+        if (name === "layout_state") {
+          try {
+            const ls = JSON.parse(decodeURIComponent(value));
+            ls.fullChatStatusPanelOpen = false;
+            ls.sideChatsExpanded = true;
+            if (Array.isArray(ls.sideChatsByUser)) {
+              ls.sideChatsByUser = ls.sideChatsByUser.map((row) => [row[0], true, true, true, false]);
+            }
+            value = encodeURIComponent(JSON.stringify(ls));
+          } catch {}
+        }
         const rawExp = expires?.[name];
         const expVal =
           rawExp && Number(rawExp) > nowSec + 3600 ? Number(rawExp) : nowSec + 7 * 86400;
@@ -1312,13 +1325,18 @@ class MusePainEngine {
             }
           );
           if (ubs.length > 0) return true;
-          return !!(
-            document.querySelector('[data-testid="hatch-composer-stop-button"]') ||
-            document.querySelector('[data-testid*="stop" i]') ||
-            document.querySelector('button[aria-label*="Stop" i]') ||
-            document.querySelector('button[aria-label*="Dừng" i]') ||
-            document.querySelector('button[aria-label*="停止"]')
-          );
+          const isComposerStopBtn = (el) => {
+            if (!el) return false;
+            if (el.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]')) return false;
+            const al = (el.getAttribute("aria-label") || "").trim();
+            if (/^stop\s+task$/i.test(al)) return false;
+            return true;
+          };
+          return Array.from(
+            document.querySelectorAll(
+              '[data-testid="hatch-composer-stop-button"], [data-testid*="composer-stop" i], button[aria-label*="Stop" i], button[aria-label*="Dừng" i], button[aria-label*="停止"]'
+            )
+          ).some(isComposerStopBtn);
         })
         .catch(() => false);
       if (ok) return true;
@@ -1479,7 +1497,21 @@ class MusePainEngine {
       let attsBeforeCount = 0;
       let matchingBeforeCount = 0;
 
+      // If another parallel scene just marked this account quota_exhausted while this page was loading, abort immediately
+      if (account.quotaStatus === "quota_exhausted" || (this.accountQuotaCooldownUntil.get(account.id) || 0) > Date.now()) {
+        const err = new Error(`Tài khoản ${account.name} đã hết lượt tạo video.`);
+        err.isQuotaError = true;
+        err.isRetryableSideChat = true;
+        throw err;
+      }
+
       await this._withAccountSendLock(account.id, async () => {
+        if (account.quotaStatus === "quota_exhausted" || (this.accountQuotaCooldownUntil.get(account.id) || 0) > Date.now()) {
+          const err = new Error(`Tài khoản ${account.name} đã hết lượt tạo video.`);
+          err.isQuotaError = true;
+          err.isRetryableSideChat = true;
+          throw err;
+        }
         onProgress(16, `[${account.name}] Đang khởi tạo đoạn chat phụ mới (New Side Chat)...`);
         await this._openFreshSideChat(page, signal);
         await this._scrollBottom(page);
@@ -1593,13 +1625,18 @@ class MusePainEngine {
             const lastReplyTxt = replyTexts.length ? replyTexts[replyTexts.length - 1] : "";
             const fullReplyTxt = replyTexts.join("\n");
 
-            const hasStop = !!(
-              document.querySelector('[data-testid="hatch-composer-stop-button"]') ||
-              document.querySelector('[data-testid*="composer-stop" i]') ||
-              document.querySelector('button[aria-label*="Stop" i]') ||
-              document.querySelector('button[aria-label*="Dừng" i]') ||
-              document.querySelector('button[aria-label*="停止"]')
-            );
+            const isComposerStopBtn = (el) => {
+              if (!el) return false;
+              if (el.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]')) return false;
+              const al = (el.getAttribute("aria-label") || "").trim();
+              if (/^stop\s+task$/i.test(al)) return false;
+              return true;
+            };
+            const hasStop = Array.from(
+              document.querySelectorAll(
+                '[data-testid="hatch-composer-stop-button"], [data-testid*="composer-stop" i], button[aria-label*="Stop" i], button[aria-label*="Dừng" i], button[aria-label*="停止"]'
+              )
+            ).some(isComposerStopBtn);
             return {
               hasUserBubble: lastUserIdx >= 0,
               replyCnt: agentBubblesAfterUser.length,
@@ -1688,8 +1725,15 @@ class MusePainEngine {
           const quotaHit = isQuotaExhaustedText(curTxt) || isQuotaExhaustedText(fullReplyTxt);
           const refusalHit = REFUSAL_RE.test(curTxt) || REFUSAL_RE.test(fullReplyTxt);
           if (quotaHit || (!hasStop && refusalHit)) {
-            const cleanMsg = (curTxt || fullReplyTxt).replace(/\s+/g, " ").trim().slice(0, 180);
-            const err = new Error(`Tài khoản ${account.name} báo giới hạn/từ chối tạo video: ${cleanMsg}`);
+            const cleanMsg = (curTxt || fullReplyTxt).replace(/^Muse:\s*/i, "").replace(/\s+/g, " ").trim().slice(0, 180);
+            if (quotaHit) {
+              this.accountQuotaCooldownUntil.set(account.id, Date.now() + 30 * 60 * 1000);
+              account.quotaStatus = "quota_exhausted";
+              account.quotaMessage = "Đã hết lượt tạo video: " + cleanMsg.slice(0, 120);
+              account.quotaExhaustedAt = new Date().toISOString();
+              this._saveAccounts();
+            }
+            const err = new Error(`Tài khoản ${account.name} đã hết lượt tạo video: ${cleanMsg}`);
             err.isQuotaError = true;
             err.isRetryableSideChat = true;
             throw err;
@@ -2085,12 +2129,23 @@ class MusePainEngine {
       hasRefImage: !!refImage
     });
 
-    // Limit attempts to the number of distinct candidate accounts (or at most 2 if non-quota transient error)
-    // Never spin 4 times on a single quota-exhausted account!
-    const maxAttempts = Math.max(2, Math.min(4, candidates.length + 1));
-    const quotaExhaustedAccountIds = new Set();
+    // Allow trying all distinct candidate accounts when failing over from quota-exhausted accounts
+    const maxAttempts = Math.max(2, candidates.length);
+    const quotaExhaustedAccountIds = new Set(
+      candidates
+        .filter((a) => a.quotaStatus === "quota_exhausted" || a.quotaStatus === "token_expired")
+        .map((a) => a.id)
+    );
     const triedAccountIds = new Set();
     let lastErr = null;
+
+    // If all candidate accounts are already marked quota_exhausted, still allow trying at least 1 in case it reset,
+    // unless all of them are currently inside their 30-min quota cooldown window
+    const nowInit = Date.now();
+    const anyNotCooling = candidates.some((a) => (this.accountQuotaCooldownUntil.get(a.id) || 0) <= nowInit);
+    if (quotaExhaustedAccountIds.size === candidates.length && anyNotCooling) {
+      quotaExhaustedAccountIds.clear();
+    }
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) {
@@ -2099,7 +2154,12 @@ class MusePainEngine {
         throw err;
       }
 
-      const availableCandidates = candidates.filter((a) => !quotaExhaustedAccountIds.has(a.id));
+      const availableCandidates = candidates.filter(
+        (a) =>
+          !quotaExhaustedAccountIds.has(a.id) &&
+          a.quotaStatus !== "token_expired" &&
+          (a.quotaStatus !== "quota_exhausted" || (this.accountQuotaCooldownUntil.get(a.id) || 0) <= Date.now())
+      );
       if (availableCandidates.length === 0) {
         break;
       }
@@ -2207,7 +2267,12 @@ class MusePainEngine {
           }
         }
 
-        const remainingHealthy = candidates.filter((a) => !quotaExhaustedAccountIds.has(a.id));
+        const remainingHealthy = candidates.filter(
+          (a) =>
+            !quotaExhaustedAccountIds.has(a.id) &&
+            a.quotaStatus !== "quota_exhausted" &&
+            a.quotaStatus !== "token_expired"
+        );
         const untriedHealthy = remainingHealthy.filter((a) => !triedAccountIds.has(a.id));
         if (remainingHealthy.length === 0 || (untriedHealthy.length === 0 && attempt >= 1)) {
           // Fail immediately! Do NOT hang or loop on exhausted/already-tried accounts.
@@ -3029,7 +3094,8 @@ class MusePainEngine {
       }
       return res.json({
         ok: true,
-        tasks
+        tasks,
+        museAccounts: this.listPublicAccounts()
       });
     });
 
