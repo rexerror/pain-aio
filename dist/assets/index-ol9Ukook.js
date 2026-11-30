@@ -65,16 +65,34 @@ function _normalizeSavedMuseItems(items) {
   });
 }
 
+function _getActiveMuseAccountPool(state) {
+  const logged = (state?.museAccounts || []).filter(
+    (a) => a.lastLoginStatus === 'logged_in' && a.quotaStatus !== 'token_expired'
+  );
+  const selected = logged.filter((a) => (state?.selectedAccountIds || []).includes(a.id));
+  const base = selected.length > 0 ? selected : logged;
+  const healthy = base.filter((a) => a.quotaStatus !== 'quota_exhausted');
+  return healthy.length > 0 ? healthy : base;
+}
+
+function _getEffectiveBatchSize(state) {
+  const modeVal = Number(state?.batchSizeMode ?? 0);
+  if (modeVal > 0) return modeVal;
+  const pool = _getActiveMuseAccountPool(state);
+  return Math.max(1, pool.length || 1);
+}
+
 function _getOrCreateMuseSession(projectId) {
   const pid = projectId || 'default';
   if (_museSessionsByProject.has(pid)) {
     return _museSessionsByProject.get(pid);
   }
-  const storageKey = 'pain_muse_studio_v6_' + pid;
+  const storageKey = 'pain_muse_studio_v7_' + pid;
   let saved = null;
   try {
     const raw =
       localStorage.getItem(storageKey) ||
+      localStorage.getItem('pain_muse_studio_v6_' + pid) ||
       localStorage.getItem('pain_muse_studio_v5_' + pid) ||
       localStorage.getItem('pain_muse_studio_v4_' + pid);
     if (raw) saved = JSON.parse(raw);
@@ -90,7 +108,8 @@ function _getOrCreateMuseSession(projectId) {
     state: {
       mode: saved?.mode || 'i2v',
       rightTab: 'scenes',
-      batchSize: Number(saved?.batchSize) || 6,
+      batchSizeMode: saved?.batchSizeMode !== undefined ? Number(saved.batchSizeMode) : 0,
+      batchSize: Number(saved?.batchSizeMode) > 0 ? Number(saved.batchSizeMode) : 6,
       currentBatch: 0,
       i2vPromptText: saved?.i2vPromptText ?? '',
       i2vPrefix: saved?.i2vPrefix ?? '',
@@ -118,9 +137,7 @@ function _getOrCreateMuseSession(projectId) {
       processLogs: [
         '[' +
           _museTimeStr() +
-          '] Sẵn sàng. Chia lô ' +
-          (Number(saved?.batchSize) || 6) +
-          ' cảnh/lô · Tự động chia tải đa tài khoản Muse-Pain.'
+          '] Sẵn sàng. Chế độ chia lô tự động theo số tài khoản (1 Prompt = 1 Tài khoản Muse-Pain).'
       ]
     }
   };
@@ -138,6 +155,7 @@ function _getOrCreateMuseSession(projectId) {
         session.storageKey,
         JSON.stringify({
           mode: s.mode,
+          batchSizeMode: s.batchSizeMode ?? 0,
           batchSize: s.batchSize,
           i2vPromptText: s.i2vPromptText,
           i2vPrefix: s.i2vPrefix,
@@ -222,8 +240,9 @@ function _startMuseSessionBackgroundSync(session) {
           // Never allow an old batch's finished/failed task to overwrite a newly created/edited scene item!
           if (!t.itemId || !it.id || t.itemId !== it.id) return it;
 
-          const totalBatches = Math.max(1, Math.ceil(list.length / (session.state.batchSize || 6)));
-          const bNum = Math.floor(idx / (session.state.batchSize || 6)) + 1;
+          const effBSize = _getEffectiveBatchSize(session.state);
+          const totalBatches = Math.max(1, Math.ceil(list.length / effBSize));
+          const bNum = Math.floor(idx / effBSize) + 1;
 
           if (t.status === 'running') {
             const prog = Math.max(6, Number(t.progress) || 10);
@@ -338,29 +357,24 @@ function _startMuseSessionBackgroundSync(session) {
   syncOnce();
 }
 
-async function _dispatchMuseTaskAndWait(session, idx, targetMode) {
+async function _dispatchMuseTaskAndWait(session, idx, targetMode, explicitAssignedAcc = null) {
   const list = targetMode === 'i2v' ? session.state.i2vItems : session.state.t2vItems;
   const item = list[idx];
   if (!item) return false;
 
   const taskKey = targetMode + '_' + idx;
-  const batchSize = session.state.batchSize || 6;
+  const batchSize = _getEffectiveBatchSize(session.state);
   const totalBatches = Math.max(1, Math.ceil(list.length / batchSize));
   const itemBatchNum = Math.floor(idx / batchSize) + 1;
 
-  const loggedAccs = (session.state.museAccounts || []).filter(
-    (a) => a.lastLoginStatus === 'logged_in' && a.quotaStatus !== 'token_expired'
-  );
-  const selectedPool = loggedAccs.filter((a) => (session.state.selectedAccountIds || []).includes(a.id));
-  const basePool = selectedPool.length > 0 ? selectedPool : loggedAccs;
-  const healthyPool = basePool.filter((a) => a.quotaStatus !== 'quota_exhausted');
-  const activePool = healthyPool.length > 0 ? healthyPool : basePool;
+  const activePool = _getActiveMuseAccountPool(session.state);
   const nextRetryCount =
     item.status === 'failed' || item.status === 'completed'
       ? (Number(item.retryCount) || 0) + 1
       : Number(item.retryCount) || 0;
   const assignedAcc =
-    activePool.length > 0 ? activePool[(idx + nextRetryCount) % activePool.length] : null;
+    explicitAssignedAcc ||
+    (activePool.length > 0 ? activePool[(idx + nextRetryCount) % activePool.length] : null);
   const assignedAccName = assignedAcc?.name || 'Muse-Pain';
 
   const selectedRes = (targetMode === 'i2v' ? session.state.i2vResolution : session.state.t2vResolution) || '720p';
@@ -460,9 +474,8 @@ async function _dispatchMuseTaskAndWait(session, idx, targetMode) {
 async function _runMuseWaveInSession(session, indices, targetMode, batchNumLabel, totalBatchesLabel) {
   session.setState({ activeRunningBatchNum: batchNumLabel });
   const delaySec = Math.max(0, Number(targetMode === 'i2v' ? session.state.i2vDelay : session.state.t2vDelay) || 0);
-  const loggedAccs = (session.state.museAccounts || []).filter((a) => a.lastLoginStatus === 'logged_in');
-  const selectedPool = loggedAccs.filter((a) => (session.state.selectedAccountIds || []).includes(a.id));
-  const activePoolCount = (selectedPool.length > 0 ? selectedPool : loggedAccs).length;
+  const activePool = _getActiveMuseAccountPool(session.state);
+  const activePoolCount = activePool.length;
 
   session.appendLog(
     '▶ Bắt đầu chạy Lô ' +
@@ -471,17 +484,20 @@ async function _runMuseWaveInSession(session, indices, targetMode, batchNumLabel
       totalBatchesLabel +
       ' (' +
       indices.length +
-      ' cảnh song song · Chia tải trên ' +
+      ' prompt song song · 1 Prompt = 1 Tài khoản trên ' +
       activePoolCount +
-      ' tài khoản Muse-Pain)...'
+      ' tài khoản Muse-Pain còn lượt)...'
   );
 
+  // Pair each prompt in the wave 1-to-1 with a distinct healthy account in activePool
   const tasks = indices.map((idx, pos) =>
     (async () => {
       if (delaySec > 0 && pos > 0) {
         await new Promise((r) => setTimeout(r, pos * delaySec * 1000));
       }
-      return await _dispatchMuseTaskAndWait(session, idx, targetMode);
+      const currentPool = _getActiveMuseAccountPool(session.state);
+      const explicitAcc = currentPool.length > 0 ? currentPool[pos % currentPool.length] : null;
+      return await _dispatchMuseTaskAndWait(session, idx, targetMode, explicitAcc);
     })()
   );
 
@@ -680,7 +696,7 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
   const {
     mode,
     rightTab,
-    batchSize,
+    batchSizeMode = 0,
     currentBatch,
     i2vPromptText,
     i2vPrefix,
@@ -785,6 +801,13 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
     const healthy = base.filter((a) => a.quotaStatus !== 'quota_exhausted');
     return healthy.length > 0 ? healthy : base;
   }, [museAccounts, selectedAccountIds]);
+
+  // Dynamic batchSize: when batchSizeMode === 0 (default), 1 batch = exact number of active healthy accounts (1 Prompt = 1 Account)
+  const batchSize = (0, W['useMemo'])(() => {
+    const m = Number(batchSizeMode) || 0;
+    if (m > 0) return m;
+    return Math.max(1, activeAccountPool.length || 1);
+  }, [batchSizeMode, activeAccountPool.length]);
 
   const accountQuotaSummary = (0, W['useMemo'])(() => {
     let okCount = 0;
@@ -1214,7 +1237,7 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
             break;
           }
           const curList = activeMode === 'i2v' ? session.state.i2vItems : session.state.t2vItems;
-          const bSize = session.state.batchSize || 6;
+          const bSize = _getEffectiveBatchSize(session.state);
           const totalB = Math.max(1, Math.ceil(curList.length / bSize));
           let nextBatch = -1;
           let nextIndices = [];
@@ -1242,14 +1265,18 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
             if (failedNow.length > 0 && !didAutoRetryPass && session.state.autoRunning) {
               didAutoRetryPass = true;
               session.appendLog(
-                '↻ Tự động chạy lại ' + failedNow.length + ' cảnh lỗi (Tự động đảo sang tài khoản khỏe)...'
+                '↻ Tự động chạy lại ' + failedNow.length + ' cảnh lỗi (1 Prompt = 1 Tài khoản khỏe)...'
               );
-              for (let i = 0; i < failedNow.length; i += bSize) {
-                if (!session.state.autoRunning) break;
-                const wave = failedNow.slice(i, i + bSize);
-                const bNum = Math.floor(wave[0] / bSize) + 1;
+              let offset = 0;
+              while (offset < failedNow.length && session.state.autoRunning) {
+                const retryBSize = _getEffectiveBatchSize(session.state);
+                const wave = failedNow.slice(offset, offset + retryBSize);
+                if (wave.length === 0) break;
+                offset += wave.length;
+                const retryTotalB = Math.max(1, Math.ceil(curList.length / retryBSize));
+                const bNum = Math.floor(wave[0] / retryBSize) + 1;
                 session.setState({ currentBatch: bNum });
-                await _runMuseWaveInSession(session, wave, activeMode, bNum, totalB);
+                await _runMuseWaveInSession(session, wave, activeMode, bNum, retryTotalB);
               }
               break;
             }
@@ -1318,12 +1345,16 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
         ' cảnh lỗi theo từng lô (Tự động đảo tài khoản khỏe)...'
     );
     try {
-      for (let i = 0; i < failedIndices.length; i += batchSize) {
-        if (!session.state.autoRunning) break;
-        const wave = failedIndices.slice(i, i + batchSize);
-        const bNum = Math.floor(wave[0] / batchSize) + 1;
+      let offset = 0;
+      while (offset < failedIndices.length && session.state.autoRunning) {
+        const curBSize = _getEffectiveBatchSize(session.state);
+        const curTotalB = Math.max(1, Math.ceil(list.length / curBSize));
+        const wave = failedIndices.slice(offset, offset + curBSize);
+        if (wave.length === 0) break;
+        offset += wave.length;
+        const bNum = Math.floor(wave[0] / curBSize) + 1;
         session.setState({ currentBatch: bNum });
-        await _runMuseWaveInSession(session, wave, activeMode, bNum, totalB);
+        await _runMuseWaveInSession(session, wave, activeMode, bNum, curTotalB);
       }
     } finally {
       session.setState({ autoRunning: false, activeRunningBatchNum: 0 });
@@ -2142,15 +2173,29 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                   'select',
                   {
                     disabled: isBusy,
-                    value: String(batchSize),
-                    onChange: (e) => session.setState({ batchSize: Number(e.target.value) || 6, currentBatch: 0 }),
+                    value: String(Number(batchSizeMode) || 0),
+                    onChange: (e) => {
+                      const nextMode = Number(e.target.value) || 0;
+                      session.setState({
+                        batchSizeMode: nextMode,
+                        batchSize: nextMode > 0 ? nextMode : Math.max(1, activeAccountPool.length || 1),
+                        currentBatch: 0
+                      });
+                    },
                     className:
                       'w-full rounded-control border border-border bg-background px-2 py-1.5 text-[12px] font-semibold focus:outline-none focus:border-primary disabled:opacity-50 disabled:cursor-not-allowed'
                   },
-                  h('option', { value: '4' }, '4 cảnh / 1 lô'),
-                  h('option', { value: '6' }, '6 cảnh / 1 lô'),
-                  h('option', { value: '8' }, '8 cảnh / 1 lô'),
-                  h('option', { value: '12' }, '12 cảnh / 1 lô')
+                  h(
+                    'option',
+                    { value: '0' },
+                    '⚡ Theo số TK (' + Math.max(1, activeAccountPool.length) + ' prompt/lô · 1:1)'
+                  ),
+                  h('option', { value: '4' }, '4 cảnh / 1 lô (Cố định)'),
+                  h('option', { value: '6' }, '6 cảnh / 1 lô (Cố định)'),
+                  h('option', { value: '8' }, '8 cảnh / 1 lô (Cố định)'),
+                  h('option', { value: '12' }, '12 cảnh / 1 lô (Cố định)'),
+                  h('option', { value: '20' }, '20 cảnh / 1 lô (Cố định)'),
+                  h('option', { value: '30' }, '30 cảnh / 1 lô (Cố định)')
                 )
               ),
               h(
