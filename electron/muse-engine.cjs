@@ -450,6 +450,8 @@ class MusePainEngine {
     this.accountQuotaCooldownUntil = new Map(); // accountId -> timestamp
     this.projectTasks = new Map(); // projectId -> Map(sceneKey -> taskState)
     this.activeActivities = new Map(); // accountId -> { accountId, provider: "muse", kind: "video", count }
+    this.refreshedLeaseCache = new Map(); // token:binding -> { lease, leaseExpiresAt, claims, exp }
+    this.refreshedLeaseInflight = new Map(); // token:binding -> Promise
     this.saveDirsFile = path.join(this.userDataDir, "muse-save-dirs.json");
     this.customSaveDirs = this._loadSaveDirs();
     this.accounts = this._loadOrSeedAccounts();
@@ -2905,7 +2907,8 @@ class MusePainEngine {
     });
 
     // Helper: Cryptographically verify Ed25519 generationLease + HWID binding against Public Key
-    const verifyGenerationLeaseFromReq = (req) => {
+    // Automatically refreshes an expired 30-min lease via /session/validate so long multi-hour runs never fail!
+    const verifyGenerationLeaseFromReq = async (req) => {
       try {
         const pubKeyPem = process.env.GENERATION_LEASE_PUBLIC_KEY;
         if (!pubKeyPem) return { ok: false, error: "Thiếu khóa xác thực hệ thống." };
@@ -2916,41 +2919,146 @@ class MusePainEngine {
         if (!lease || typeof lease !== "string") {
           return { ok: false, error: "Bạn cần đăng nhập tài khoản PAIN-AiO hợp lệ để tạo video." };
         }
-        const parts = lease.split(".");
-        if (parts.length !== 3 || parts[0] !== "v1") {
-          return { ok: false, error: "Phiên xác thực (Lease) không hợp lệ." };
-        }
-        const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, "utf8");
-        const sigBuf = Buffer.from(parts[2], "base64url");
-        const isValidSig = crypto.verify(null, signingInput, pubKeyPem, sigBuf);
-        if (!isValidSig) {
-          return { ok: false, error: "Chữ ký số Ed25519 không hợp lệ (Phát hiện giả mạo License)." };
-        }
-        const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-        const nowSec = Math.floor(Date.now() / 1000);
-        if (!claims || claims.licenseStatus !== "active" || !claims.exp || claims.exp < nowSec) {
-          return { ok: false, error: "Phiên đăng nhập PAIN-AiO đã hết hạn, vui lòng đăng nhập lại." };
-        }
+
+        let devInfo = null;
         const rawDevHeader = req.headers["x-phoma-device-info"];
         if (rawDevHeader) {
-          const devInfo = JSON.parse(decodeURIComponent(String(rawDevHeader)));
-          const expectedBinding = crypto
-            .createHash("sha256")
-            .update(`${devInfo.machineId}:${devInfo.installationId}`, "utf8")
-            .digest("hex");
-          if (claims.deviceBinding !== expectedBinding) {
-            return { ok: false, error: "Tài khoản không khớp với mã phần cứng máy tính này (HWID Mismatch)." };
-          }
+          try {
+            devInfo = JSON.parse(decodeURIComponent(String(rawDevHeader)));
+          } catch {}
         }
-        return { ok: true, claims };
+
+        const verifySignedLease = (rawLease) => {
+          const parts = String(rawLease || "").split(".");
+          if (parts.length !== 3 || parts[0] !== "v1") {
+            return { ok: false, reason: "invalid_format", error: "Phiên xác thực (Lease) không hợp lệ." };
+          }
+          const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, "utf8");
+          const sigBuf = Buffer.from(parts[2], "base64url");
+          const isValidSig = crypto.verify(null, signingInput, pubKeyPem, sigBuf);
+          if (!isValidSig) {
+            return { ok: false, reason: "invalid_sig", error: "Chữ ký số Ed25519 không hợp lệ (Phát hiện giả mạo License)." };
+          }
+          const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+          if (devInfo && devInfo.machineId && devInfo.installationId) {
+            const expectedBinding = crypto
+              .createHash("sha256")
+              .update(`${devInfo.machineId}:${devInfo.installationId}`, "utf8")
+              .digest("hex");
+            if (claims.deviceBinding !== expectedBinding) {
+              return { ok: false, reason: "hwid_mismatch", error: "Tài khoản không khớp với mã phần cứng máy tính này (HWID Mismatch)." };
+            }
+          }
+          if (!claims || claims.licenseStatus !== "active") {
+            return { ok: false, reason: "inactive", error: "Tài khoản PAIN-AiO không hoạt động." };
+          }
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (!claims.exp || claims.exp < nowSec) {
+            return { ok: false, reason: "expired", claims, error: "Phiên đăng nhập PAIN-AiO đã hết hạn, vui lòng đăng nhập lại." };
+          }
+          return { ok: true, claims };
+        };
+
+        const initialCheck = verifySignedLease(lease);
+        if (initialCheck.ok) {
+          return initialCheck;
+        }
+        if (initialCheck.reason !== "expired") {
+          return initialCheck;
+        }
+
+        // The Ed25519 signature & HWID binding are 100% genuine, only the 30-min exp elapsed -> auto-refresh silently!
+        const authHeader = String(req.headers["authorization"] || "");
+        const authToken = authHeader.replace(/^Bearer\s+/i, "").trim();
+        if (!authToken) {
+          return initialCheck;
+        }
+
+        const cacheKey = `${authToken}:${initialCheck.claims?.deviceBinding || ""}`;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const cached = this.refreshedLeaseCache.get(cacheKey);
+        if (cached && cached.exp > nowSec + 30) {
+          return {
+            ok: true,
+            claims: cached.claims,
+            refreshedLease: cached.lease,
+            refreshedLeaseExpiresAt: cached.leaseExpiresAt
+          };
+        }
+
+        let inflight = this.refreshedLeaseInflight.get(cacheKey);
+        if (!inflight) {
+          const licenseOrigin = (process.env.LICENSE_API_ORIGIN || "https://pain-aio-auth.nd-thngg.workers.dev").replace(/\/+$/, "");
+          inflight = (async () => {
+            let lastNetErr = null;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                const resp = await fetch(`${licenseOrigin}/session/validate`, {
+                  method: "POST",
+                  headers: {
+                    Authorization: `Bearer ${authToken}`,
+                    "Content-Type": "application/json"
+                  },
+                  body: JSON.stringify({
+                    deviceInfo: devInfo || {},
+                    issueGenerationLease: true
+                  }),
+                  signal: AbortSignal.timeout(10000)
+                });
+                const data = await resp.json().catch(() => null);
+                if (resp.ok && data?.generationLease) {
+                  const freshCheck = verifySignedLease(data.generationLease);
+                  if (freshCheck.ok) {
+                    const entry = {
+                      lease: data.generationLease,
+                      leaseExpiresAt: data.leaseExpiresAt || null,
+                      claims: freshCheck.claims,
+                      exp: freshCheck.claims.exp
+                    };
+                    this.refreshedLeaseCache.set(cacheKey, entry);
+                    return {
+                      ok: true,
+                      claims: entry.claims,
+                      refreshedLease: entry.lease,
+                      refreshedLeaseExpiresAt: entry.leaseExpiresAt
+                    };
+                  }
+                  return freshCheck;
+                }
+                if (resp.status === 401 || resp.status === 403) {
+                  this.refreshedLeaseCache.delete(cacheKey);
+                  return {
+                    ok: false,
+                    error: data?.message || "Phiên đăng nhập PAIN-AiO đã hết hạn, vui lòng đăng nhập lại."
+                  };
+                }
+                lastNetErr = new Error(`HTTP ${resp.status}`);
+              } catch (e) {
+                lastNetErr = e;
+              }
+              if (attempt === 0) {
+                await new Promise((r) => setTimeout(r, 400));
+              }
+            }
+            return {
+              ok: false,
+              error: `Không kết nối được máy chủ gia hạn phiên PAIN-AiO (${lastNetErr?.message || "network"}). Vui lòng thử lại.`
+            };
+          })().finally(() => {
+            this.refreshedLeaseInflight.delete(cacheKey);
+          });
+          this.refreshedLeaseInflight.set(cacheKey, inflight);
+        }
+
+        return await inflight;
       } catch (err) {
         return { ok: false, error: "Lỗi xác thực bản quyền PAIN-AiO: " + err.message };
       }
     };
 
     // 6. Non-blocking Background Task Runner Endpoints (zero SSE connection starvation, survives tab switches!)
-    app.post("/__projects/:id/muse-tasks/start", (req, res) => {
-      const leaseCheck = verifyGenerationLeaseFromReq(req);
+    app.post("/__projects/:id/muse-tasks/start", async (req, res) => {
+      const leaseCheck = await verifyGenerationLeaseFromReq(req);
       if (!leaseCheck.ok) {
         return res.status(403).json({ ok: false, code: "AUTH_REQUIRED", error: leaseCheck.error });
       }
@@ -3086,7 +3194,13 @@ class MusePainEngine {
       return res.json({
         ok: true,
         taskKey: key,
-        status: "running"
+        status: "running",
+        ...(leaseCheck.refreshedLease
+          ? {
+              refreshedLease: leaseCheck.refreshedLease,
+              refreshedLeaseExpiresAt: leaseCheck.refreshedLeaseExpiresAt || null
+            }
+          : {})
       });
     });
 
