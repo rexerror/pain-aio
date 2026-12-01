@@ -357,6 +357,86 @@ function _startMuseSessionBackgroundSync(session) {
   syncOnce();
 }
 
+var _painLeaseRefreshPromise = null;
+function _decodePainLeaseExp(lease) {
+  try {
+    if (!lease || typeof lease !== 'string') return 0;
+    const parts = lease.split('.');
+    if (parts.length !== 3) return 0;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+    const claims = JSON.parse(atob(b64 + pad));
+    return Number(claims?.exp) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function _ensureFreshPainLease(force = false) {
+  const st = Q['getState']();
+  if (!st?.accessToken) return false;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expSec = _decodePainLeaseExp(st.generationLease);
+  if (!force && expSec > nowSec + 180) {
+    return true;
+  }
+  if (_painLeaseRefreshPromise) {
+    return await _painLeaseRefreshPromise;
+  }
+  _painLeaseRefreshPromise = (async () => {
+    try {
+      const devInfo = st.deviceInfo || (typeof Hi === 'function' ? await Hi() : null);
+      let origin = typeof Ri === 'string' && Ri ? Ri : 'https://pain-aio-auth.nd-thngg.workers.dev';
+      while (origin.endsWith('/')) origin = origin.slice(0, -1);
+      const res = await fetch(origin + '/session/validate', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          Authorization: 'Bearer ' + st.accessToken
+        },
+        body: JSON.stringify({
+          deviceInfo: devInfo || {},
+          issueGenerationLease: true
+        })
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (data && data.generationLease) {
+        const cur = Q['getState']();
+        const nextLicense = data.license ? { ...cur.license, ...data.license } : cur.license;
+        const nextUser = data.user || cur.user;
+        const nextDevice = data.device || cur.device;
+        Q['setState']({
+          generationLease: data.generationLease,
+          leaseExpiresAt: data.leaseExpiresAt || cur.leaseExpiresAt,
+          license: nextLicense,
+          user: nextUser,
+          device: nextDevice,
+          ...(devInfo ? { deviceInfo: devInfo } : {})
+        });
+        try {
+          if (typeof ea === 'function') {
+            ea({
+              user: nextUser,
+              license: nextLicense,
+              device: nextDevice,
+              generationLease: data.generationLease,
+              leaseExpiresAt: data.leaseExpiresAt || cur.leaseExpiresAt
+            });
+          }
+        } catch {}
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      _painLeaseRefreshPromise = null;
+    }
+  })();
+  return await _painLeaseRefreshPromise;
+}
+
 async function _dispatchMuseTaskAndWait(session, idx, targetMode, explicitAssignedAcc = null) {
   const list = targetMode === 'i2v' ? session.state.i2vItems : session.state.t2vItems;
   const item = list[idx];
@@ -436,19 +516,39 @@ async function _dispatchMuseTaskAndWait(session, idx, targetMode, explicitAssign
     if (!(await Ta('Bạn cần đăng nhập tài khoản PAIN-AiO hợp lệ để tạo video.', { showPrompt: true }))) {
       throw new Error('Bạn cần đăng nhập tài khoản PAIN-AiO hợp lệ để tạo video.');
     }
-    const authState = Q['getState']();
-    const reqInit = Ea('/__projects/' + encodeURIComponent(session.projectId) + '/muse-tasks/start', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        ...payload,
-        generationLease: authState['generationLease'] || null
-      })
-    });
-    const r = await fetch(_0x394185('/__projects/' + encodeURIComponent(session.projectId) + '/muse-tasks/start'), reqInit);
+    // Silently renew 30-min generationLease before it expires so multi-hour batch runs never stall
+    await _ensureFreshPainLease(false);
+
+    const startTaskOnce = async () => {
+      const authState = Q['getState']();
+      const reqInit = Ea('/__projects/' + encodeURIComponent(session.projectId) + '/muse-tasks/start', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          generationLease: authState['generationLease'] || null
+        })
+      });
+      return await fetch(_0x394185('/__projects/' + encodeURIComponent(session.projectId) + '/muse-tasks/start'), reqInit);
+    };
+
+    let r = await startTaskOnce();
+    if (r.status === 403) {
+      const errTry = await r.clone().json().catch(() => ({}));
+      if (errTry?.code === 'AUTH_REQUIRED' && (await _ensureFreshPainLease(true))) {
+        r = await startTaskOnce();
+      }
+    }
     if (!r.ok) {
       const errData = await r.json().catch(() => ({}));
       throw new Error(errData.error || 'Không khởi chạy được tác vụ Muse-Pain');
+    }
+    const okData = await r.json().catch(() => null);
+    if (okData?.refreshedLease) {
+      Q['setState']({
+        generationLease: okData.refreshedLease,
+        ...(okData.refreshedLeaseExpiresAt ? { leaseExpiresAt: okData.refreshedLeaseExpiresAt } : {})
+      });
     }
   } catch (err) {
     updateList({
