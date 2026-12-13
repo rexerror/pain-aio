@@ -75,6 +75,53 @@ function _getActiveMuseAccountPool(state) {
   return healthy.length > 0 ? healthy : base;
 }
 
+function _getEnglishResolutionPrompt(res) {
+  const r = String(res || '720p').trim().toLowerCase();
+  if (r === '4k' || r === '2160p') return 'Generate 4K Ultra HD 2160p video';
+  if (r === '2k' || r === '1440p') return 'Generate 2K QHD 1440p video';
+  if (r === '1080p' || r === '1080' || r === 'hd' || r === 'fhd') return 'Generate 1080p Full HD video';
+  return 'Generate 720p HD video';
+}
+
+function _formatMuseShortRemain(diffMs) {
+  const sec = Math.max(0, Math.floor(diffMs / 1000));
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.max(1, Math.floor((sec % 3600) / 60));
+  if (days > 0) return days + 'n ' + hours + 'g';
+  if (hours > 0) return hours + 'g ' + mins + 'p';
+  return mins + 'p';
+}
+
+function _formatMuseClockVi(tsMs) {
+  const dt = new Date(tsMs);
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const mo = String(dt.getMonth() + 1).padStart(2, '0');
+  return hh + ':' + mm + ' ' + dd + '/' + mo;
+}
+
+function _formatMuseQuotaTiming(acc, nowMs) {
+  if (!acc || acc.quotaStatus !== 'quota_exhausted') return null;
+  const resetMs = acc.quotaResetAt ? Date.parse(acc.quotaResetAt) : 0;
+  const isWeekly = acc.quotaType === 'weekly_tokens';
+  if (Number.isFinite(resetMs) && resetMs > nowMs) {
+    const shortRem = _formatMuseShortRemain(resetMs - nowMs);
+    const clockStr = _formatMuseClockVi(resetMs);
+    return {
+      resetMs,
+      badgeText: (isWeekly ? '⛔ Hết tuần · còn ' : '⛔ Hết lượt · còn ') + shortRem,
+      subText: (isWeekly ? 'Hết Token tuần' : 'Hết giới hạn 24h') + ' · Mở lại lúc ' + clockStr
+    };
+  }
+  return {
+    resetMs: 0,
+    badgeText: isWeekly ? '⛔ Hết Token tuần' : '⛔ Hết lượt 24h',
+    subText: acc.quotaMessage || 'Đã hết lượt tạo video'
+  };
+}
+
 function _getEffectiveBatchSize(state) {
   const modeVal = Number(state?.batchSizeMode ?? 0);
   if (modeVal > 0) return modeVal;
@@ -130,7 +177,7 @@ function _getOrCreateMuseSession(projectId) {
       t2vDelay: Number(saved?.t2vDelay) || 0,
       t2vItems: _normalizeSavedMuseItems(saved?.t2vItems),
       saveDir: '',
-      museAccounts: [],
+      museAccounts: Array.isArray(saved?.museAccounts) ? saved.museAccounts : [],
       selectedAccountIds: Array.isArray(saved?.selectedAccountIds) ? saved.selectedAccountIds : [],
       autoRunning: false,
       activeRunningBatchNum: 0,
@@ -175,6 +222,7 @@ function _getOrCreateMuseSession(projectId) {
           t2vDuration: s.t2vDuration,
           t2vDelay: s.t2vDelay,
           t2vItems: s.t2vItems,
+          museAccounts: s.museAccounts,
           selectedAccountIds: s.selectedAccountIds
         })
       );
@@ -330,10 +378,10 @@ function _startMuseSessionBackgroundSync(session) {
       let nextAccs = session.state.museAccounts;
       if (Array.isArray(d.museAccounts)) {
         const curSig = (session.state.museAccounts || [])
-          .map((a) => [a.id, a.lastLoginStatus, a.quotaStatus, a.quotaMessage, a.activeTaskCount, a.successCount].join(':'))
+          .map((a) => [a.id, a.lastLoginStatus, a.quotaStatus, a.quotaType, a.quotaResetAt, a.quotaMessage, a.activeTaskCount, a.successCount].join(':'))
           .join('|');
         const newSig = d.museAccounts
-          .map((a) => [a.id, a.lastLoginStatus, a.quotaStatus, a.quotaMessage, a.activeTaskCount, a.successCount].join(':'))
+          .map((a) => [a.id, a.lastLoginStatus, a.quotaStatus, a.quotaType, a.quotaResetAt, a.quotaMessage, a.activeTaskCount, a.successCount].join(':'))
           .join('|');
         if (curSig !== newSig) {
           nextAccs = d.museAccounts;
@@ -458,7 +506,7 @@ async function _dispatchMuseTaskAndWait(session, idx, targetMode, explicitAssign
   const assignedAccName = assignedAcc?.name || 'Muse-Pain';
 
   const selectedRes = (targetMode === 'i2v' ? session.state.i2vResolution : session.state.t2vResolution) || '720p';
-  const resDirective = 'Tạo video ' + selectedRes;
+  const resDirective = _getEnglishResolutionPrompt(selectedRes);
   const pre = (targetMode === 'i2v' ? session.state.i2vPrefix : session.state.t2vPrefix).trim();
   const suf = (targetMode === 'i2v' ? session.state.i2vSuffix : session.state.t2vSuffix).trim();
   const core = String(item.prompt || '').trim() || 'Cinematic smooth motion, high quality';
@@ -909,23 +957,42 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
     return Math.max(1, activeAccountPool.length || 1);
   }, [batchSizeMode, activeAccountPool.length]);
 
+  const [nowTick, setNowTick] = (0, W['useState'])(() => Date.now());
+  (0, W['useEffect'])(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 30000);
+    return () => clearInterval(t);
+  }, []);
+
   const accountQuotaSummary = (0, W['useMemo'])(() => {
     let okCount = 0;
     let quotaExhaustedCount = 0;
     let tokenExpiredCount = 0;
+    let earliestResetMs = Infinity;
+    let earliestAccName = '';
     for (const acc of museAccounts) {
       if (acc.quotaStatus === 'token_expired') {
         tokenExpiredCount++;
       } else if (acc.lastLoginStatus === 'logged_in') {
         if (acc.quotaStatus === 'quota_exhausted') {
           quotaExhaustedCount++;
+          const rMs = acc.quotaResetAt ? Date.parse(acc.quotaResetAt) : 0;
+          if (Number.isFinite(rMs) && rMs > nowTick && rMs < earliestResetMs) {
+            earliestResetMs = rMs;
+            earliestAccName = acc.name || '';
+          }
         } else {
           okCount++;
         }
       }
     }
-    return { okCount, quotaExhaustedCount, tokenExpiredCount };
-  }, [museAccounts]);
+    return {
+      okCount,
+      quotaExhaustedCount,
+      tokenExpiredCount,
+      earliestResetMs: Number.isFinite(earliestResetMs) ? earliestResetMs : 0,
+      earliestAccName
+    };
+  }, [museAccounts, nowTick]);
 
   const getAssignedAccountForScene = (0, W['useCallback'])(
     (sceneIdx) => {
@@ -2259,7 +2326,7 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                     className:
                       'w-full rounded-control border border-border bg-background px-2 py-1.5 text-[12px] font-semibold focus:outline-none focus:border-primary disabled:opacity-50 disabled:cursor-not-allowed'
                   },
-                  h('option', { value: '720p' }, '720p — Nhẹ & Nhanh'),
+                  h('option', { value: '720p' }, '720p — HD (Nhẹ & Nhanh)'),
                   h('option', { value: '1080p' }, '1080p — Full HD'),
                   h('option', { value: '2K' }, '2K — QHD (1440p)'),
                   h('option', { value: '4K' }, '4K — Ultra HD (2160p)')
@@ -2328,8 +2395,8 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
               h(
                 'span',
                 null,
-                '✓ Tự động chèn đầu Prompt: "Tạo video ' +
-                  ((mode === 'i2v' ? i2vResolution : t2vResolution) || '720p') +
+                '✓ Tự động chèn đầu Prompt (EN): "' +
+                  _getEnglishResolutionPrompt((mode === 'i2v' ? i2vResolution : t2vResolution) || '720p') +
                   ', ..."'
               ),
               h(
@@ -2427,16 +2494,37 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                   })
               )
             ),
+            accountQuotaSummary.earliestResetMs > nowTick &&
+              h(
+                'div',
+                {
+                  className:
+                    'rounded-control border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[10px] font-mono text-rose-300 flex items-center justify-between'
+                },
+                h(
+                  'span',
+                  null,
+                  '⏱ TK mở lại lượt sớm nhất (' +
+                    accountQuotaSummary.earliestAccName +
+                    '): ' +
+                    _formatMuseClockVi(accountQuotaSummary.earliestResetMs)
+                ),
+                h(
+                  'span',
+                  { className: 'font-bold text-rose-200' },
+                  'Còn ' + _formatMuseShortRemain(accountQuotaSummary.earliestResetMs - nowTick)
+                )
+              ),
             h(
               'p',
               { className: 'text-[10px] text-muted-foreground leading-snug' },
               isBusy
-                ? 'Đang trong tiến trình tạo video — tài khoản nào hết lượt hoặc hết token sẽ hiển thị cảnh báo đỏ ngay bên dưới và tự chuyển sang TK kế tiếp.'
-                : 'Tích chọn các tài khoản Muse-Pain để chia tải (hiển thị trực tiếp trạng thái Còn lượt / Hết lượt tạo video / Hết hạn Token):'
+                ? 'Đang trong tiến trình tạo video — tài khoản nào hết lượt hoặc hết token sẽ hiển thị thời gian đếm ngược mở lại và tự chuyển sang TK kế tiếp.'
+                : 'Tích chọn các tài khoản Muse-Pain để chia tải (tự động lưu trạng thái & đếm ngược giờ reset 24h / 7 ngày ngay cả khi tắt mở lại tool):'
             ),
             h(
               'div',
-              { className: 'max-h-44 overflow-y-auto space-y-1.5 pr-0.5' },
+              { className: 'max-h-48 overflow-y-auto space-y-1.5 pr-0.5' },
               museAccounts.length === 0
                 ? h(
                     'div',
@@ -2449,6 +2537,7 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                     const isTokenExpired = acc.quotaStatus === 'token_expired';
                     const isQuotaExhausted = isLogged && acc.quotaStatus === 'quota_exhausted';
                     const isHealthy = isLogged && !isTokenExpired && !isQuotaExhausted;
+                    const quotaTiming = isQuotaExhausted ? _formatMuseQuotaTiming(acc, nowTick) : null;
                     const activeTasks = Number(acc.activeTaskCount) || 0;
                     const successVidCount = Number(acc.successCount) || 0;
                     const isChecked = selectedAccountIds.includes(acc.id);
@@ -2457,7 +2546,9 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                       'div',
                       {
                         key: acc.id,
-                        title: acc.quotaMessage || (acc.email ? 'Email: ' + acc.email : acc.name),
+                        title:
+                          (quotaTiming ? quotaTiming.subText + (acc.quotaMessage ? ' — ' + acc.quotaMessage : '') : acc.quotaMessage) ||
+                          (acc.email ? 'Email: ' + acc.email : acc.name),
                         className: K(
                           'flex items-center justify-between gap-2 rounded-control border px-2.5 py-1.5 text-[11px] transition-colors',
                           isTokenExpired
@@ -2524,18 +2615,19 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                                 '(' + successVidCount + ' vid)'
                               )
                           ),
-                          (isQuotaExhausted || isTokenExpired) &&
-                            acc.quotaMessage &&
-                            h(
-                              'span',
-                              {
-                                className: K(
-                                  'text-[9px] truncate',
-                                  isTokenExpired ? 'text-amber-300/90' : 'text-rose-300/90'
-                                )
-                              },
-                              acc.quotaMessage
-                            )
+                          isQuotaExhausted && quotaTiming
+                            ? h(
+                                'span',
+                                { className: 'text-[9.5px] font-mono truncate text-rose-300' },
+                                quotaTiming.subText
+                              )
+                            : isTokenExpired &&
+                              acc.quotaMessage &&
+                              h(
+                                'span',
+                                { className: 'text-[9px] truncate text-amber-300/90' },
+                                acc.quotaMessage
+                              )
                         ),
                         isTokenExpired
                           ? h(
@@ -2551,9 +2643,9 @@ function MusePainStudioWorkspace({ projectId, projectName, automation, projectIm
                                 'span',
                                 {
                                   className:
-                                    'rounded px-1.5 py-0.5 text-[9.5px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 shrink-0'
+                                    'rounded px-1.5 py-0.5 text-[9.5px] font-bold font-mono bg-rose-500/20 text-rose-200 border border-rose-500/40 shrink-0'
                                 },
-                                '⛔ Hết lượt video'
+                                quotaTiming ? quotaTiming.badgeText : '⛔ Hết lượt video'
                               )
                             : isHealthy
                               ? activeTasks > 0
