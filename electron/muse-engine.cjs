@@ -588,18 +588,22 @@ function collectMuseAttachmentsInDom() {
 
   function isAfterLastUser(el) {
     if (!el || !el.closest) return false;
-    if (el.closest('[role="dialog"], dialog, [data-hatch-video-fullscreen]')) return true;
+    if (el.closest('[data-hatch-media-lightbox="true"], [role="dialog"], dialog, [data-hatch-video-fullscreen]')) return true;
     if (!lastUserBubble) return true;
     return Boolean(lastUserBubble.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
   }
 
   function isExcludedChrome(el) {
     if (!el || !el.closest) return true;
-    if (el.closest('[data-testid*="status-panel"], [data-testid*="side-chats"], [class*="chat-user-bubble"]')) {
+    if (
+      el.closest(
+        '[data-testid*="status-panel"], [data-testid*="side-chats"], [data-hatch-avatar-interaction], [data-hatch-avatar-stage], [data-hatch-avatar-host], [class*="hatch-muse-charm"], [class*="status-avatar"], [class*="chat-user-bubble"]'
+      )
+    ) {
       return true;
     }
-    // Allow elements inside Media Lightbox ([role="dialog"] / [data-hatch-video-fullscreen]) even if inside a dialog <header>!
-    if (el.closest('[role="dialog"], dialog, [data-hatch-video-fullscreen]')) {
+    // Allow elements inside Media Lightbox ([data-hatch-media-lightbox="true"] / [role="dialog"] / [data-hatch-video-fullscreen]) even if inside a dialog <header>!
+    if (el.closest('[data-hatch-media-lightbox="true"], [role="dialog"], dialog, [data-hatch-video-fullscreen]')) {
       return false;
     }
     // IMPORTANT: Never exclude [class*="group/msg"] or [class*="group/message"] because Muse wraps agent video messages in .group/msg!
@@ -635,9 +639,12 @@ function collectMuseAttachmentsInDom() {
   function isVideoCardContainer(el) {
     if (!el || !el.closest) return false;
     if (
-      el.closest('[data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"]') ||
+      el.getAttribute?.("data-hatch-media-owner") === "avatar-layer" ||
       el.hasAttribute?.("data-hatch-avatar-layer") ||
-      el.hasAttribute?.("data-hatch-avatar-slot")
+      el.hasAttribute?.("data-hatch-avatar-slot") ||
+      el.closest(
+        '[data-hatch-avatar-interaction], [data-hatch-avatar-stage], [data-hatch-avatar-host], [class*="hatch-muse-charm"], [class*="status-avatar"], [aria-hidden="true"]'
+      )
     ) {
       return false;
     }
@@ -654,12 +661,13 @@ function collectMuseAttachmentsInDom() {
     if (/(?:video\s+duration|thời\s+lượng\s+video|影片長度|视频时长|مدة الفيديو)\s*[:：]?\s*\d{1,2}:\d{2}/i.test(txt)) {
       return true;
     }
-    const btns = scope.querySelectorAll("button, [role=button]");
+    const btns = [scope, ...Array.from(scope.querySelectorAll("button, [role=button]"))];
     for (let i = 0; i < btns.length; i++) {
       const b = btns[i];
+      if (!b || !b.getAttribute) continue;
       const lbl = [b.getAttribute("aria-label") || "", b.getAttribute("title") || "", b.innerText || ""].join(" ");
       if (
-        /open\s+video|play\s+video|mở\s+video|phát\s+video|開啟影片|播放影片|打开视频|播放视频|فتح الفيديو|تشغيل الفيديو/i.test(
+        /open\s+(?:animated\s+)?video|play\s+video|mở\s+video|phát\s+video|開啟影片|播放影片|打开视频|播放视频|فتح الفيديو|تشغيل الفيديو/i.test(
           lbl
         )
       ) {
@@ -675,14 +683,25 @@ function collectMuseAttachmentsInDom() {
     const poster = v.poster || (v.getAttribute && v.getAttribute("poster")) || "";
     if (isMuseAvatarOrUiUrl(s) || isMuseAvatarOrUiUrl(poster)) return true;
 
-    // Muse's animated avatars/mascots explicitly carry data-hatch-avatar-* / aria-hidden="true"
+    // Muse's animated avatars/mascots explicitly carry data-hatch-media-owner="avatar-layer" / data-hatch-avatar-* / aria-hidden="true"
     if (
+      v.getAttribute?.("data-hatch-media-owner") === "avatar-layer" ||
       v.hasAttribute?.("data-hatch-avatar-layer") ||
       v.hasAttribute?.("data-hatch-avatar-slot") ||
       v.getAttribute("aria-hidden") === "true" ||
-      (v.closest && v.closest('[data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"]'))
+      (v.closest &&
+        v.closest(
+          '[data-hatch-avatar-interaction], [data-hatch-avatar-stage], [data-hatch-avatar-host], [class*="hatch-muse-charm"], [class*="status-avatar"], [aria-hidden="true"]'
+        ))
     ) {
       return true;
+    }
+
+    // Muse mascot animations are always 480x480 square (<= 600px), whereas real generated videos are >= 720p (1280x720 / 720x1280+)
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      if ((v.videoWidth === v.videoHeight && v.videoWidth <= 600) || Math.max(v.videoWidth, v.videoHeight) < 600) {
+        return true;
+      }
     }
 
     const inLightbox = !!(
@@ -1780,7 +1799,9 @@ class MusePainEngine {
       const st = await page
         .evaluate(() => {
           if (document.readyState !== "complete") return "loading";
-          if (!document.querySelector("textarea")) return "no-ta";
+          const ta = document.querySelector("textarea");
+          if (!ta) return "no-ta";
+          if (ta.disabled || ta.getAttribute("aria-disabled") === "true") return "ta-disabled";
           const h = document.querySelector("[data-hatch-shell-hydration-state]");
           if (h && h.getAttribute("data-hatch-shell-hydration-state") !== "hydrated") return "hydrating";
           const skel = document.querySelector('[data-testid="hatch-side-chats-list-skeleton"]');
@@ -2305,11 +2326,10 @@ class MusePainEngine {
     await page
       .evaluateOnNewDocument(() => {
         try {
-          window.__painAllowBlobCapture = false;
-          window.__painCapturedVideoBlobs = [];
           window.__painCapturedDownloadBlobs = [];
           window.__painCapturedDownloads = [];
           window.__painBlobMap = new Map();
+          window.__painAvatarBlobUrls = new Set();
 
           const isAvatarUrl = (s) => {
             if (!s) return false;
@@ -2320,6 +2340,39 @@ class MusePainEngine {
             const re =
               /\/videos\/avatars\/|workspace\/avatars\/|assets\/avatar|generate_avatar|-(?:working|making_something|connecting|waiting_for_subagents|idle|resume)\.(?:mp4|webm|mov)|hatch_(?:connecting|working)|jollybot|avatar|emoji|mascot/i;
             return re.test(s) || re.test(dec);
+          };
+
+          window.__painRefreshAvatarBlobUrls = () => {
+            try {
+              const vids = document.querySelectorAll("video");
+              for (let i = 0; i < vids.length; i++) {
+                const v = vids[i];
+                const isAv =
+                  v.getAttribute("data-hatch-media-owner") === "avatar-layer" ||
+                  v.hasAttribute("data-hatch-avatar-layer") ||
+                  v.hasAttribute("data-hatch-avatar-slot") ||
+                  v.getAttribute("aria-hidden") === "true" ||
+                  !!v.closest(
+                    '[data-hatch-avatar-interaction], [data-hatch-avatar-stage], [data-hatch-avatar-host], [class*="hatch-muse-charm"], [class*="status-avatar"], [aria-hidden="true"]'
+                  ) ||
+                  (v.videoWidth > 0 &&
+                    v.videoHeight > 0 &&
+                    ((v.videoWidth === v.videoHeight && v.videoWidth <= 600) ||
+                      Math.max(v.videoWidth, v.videoHeight) < 600));
+                if (isAv) {
+                  const s1 = v.currentSrc || "";
+                  const s2 = v.src || v.getAttribute("src") || "";
+                  if (s1) {
+                    window.__painAvatarBlobUrls.add(s1);
+                    window.__painBlobMap?.delete(s1);
+                  }
+                  if (s2) {
+                    window.__painAvatarBlobUrls.add(s2);
+                    window.__painBlobMap?.delete(s2);
+                  }
+                }
+              }
+            } catch {}
           };
 
           const origCreateObjectURL = URL.createObjectURL.bind(URL);
@@ -2334,28 +2387,19 @@ class MusePainEngine {
                   mime === "binary/octet-stream" ||
                   mime === ""
                 ) {
-                  const rec = {
-                    url,
-                    blob: obj,
-                    size: obj.size,
-                    type: mime || "video/mp4",
-                    ts: Date.now()
-                  };
-                  // Index every video/octet Blob by its blob: URL so synchronous URL.revokeObjectURL(u) after <a download>.click()
-                  // NEVER loses the underlying Blob payload!
+                  // Index by exact blob: URL ONLY — NEVER push into an unattributed array because Muse's HatchBlobCache
+                  // continuously calls URL.createObjectURL(video/mp4) for 480x480 mascot animations at random times!
                   if (window.__painBlobMap) {
-                    window.__painBlobMap.set(url, rec);
-                    if (window.__painBlobMap.size > 32) {
+                    window.__painBlobMap.set(url, {
+                      url,
+                      blob: obj,
+                      size: obj.size,
+                      type: mime || "video/mp4",
+                      ts: Date.now()
+                    });
+                    if (window.__painBlobMap.size > 48) {
                       const oldestKey = window.__painBlobMap.keys().next().value;
                       if (oldestKey) window.__painBlobMap.delete(oldestKey);
-                    }
-                  }
-                  // IMPORTANT: Only push into __painCapturedVideoBlobs AFTER __painAllowBlobCapture === true,
-                  // so HatchBlobCache's IndexedDB avatar animations are NEVER mistakenly treated as unsolicited blobs!
-                  if (window.__painAllowBlobCapture) {
-                    window.__painCapturedVideoBlobs.push(rec);
-                    if (window.__painCapturedVideoBlobs.length > 8) {
-                      window.__painCapturedVideoBlobs.shift();
                     }
                   }
                 }
@@ -2367,15 +2411,20 @@ class MusePainEngine {
           const origAnchorClick = HTMLAnchorElement.prototype.click;
           HTMLAnchorElement.prototype.click = function (...args) {
             try {
+              if (typeof window.__painRefreshAvatarBlobUrls === "function") {
+                window.__painRefreshAvatarBlobUrls();
+              }
               const href = this.href || this.getAttribute("href") || "";
               const dl = this.getAttribute("download");
+              const isKnownAvatar = window.__painAvatarBlobUrls && window.__painAvatarBlobUrls.has(href);
               if (
                 href &&
+                !isKnownAvatar &&
                 !isAvatarUrl(href) &&
                 !isAvatarUrl(dl || "") &&
                 (dl !== null || /\.(mp4|webm|mov|m4v)|video-proxy|fileserver-read|^blob:/i.test(href))
               ) {
-                if (/^blob:/i.test(href) && window.__painBlobMap && window.__painBlobMap.has(href)) {
+                if (dl !== null && /^blob:/i.test(href) && window.__painBlobMap && window.__painBlobMap.has(href)) {
                   const blobRec = window.__painBlobMap.get(href);
                   if (blobRec && blobRec.blob && blobRec.blob.size > 8192) {
                     window.__painCapturedDownloadBlobs.push({
@@ -2471,37 +2520,34 @@ class MusePainEngine {
       const meta = await page
         .evaluate(
           (pref, key) => {
+            if (typeof window.__painRefreshAvatarBlobUrls === "function") {
+              window.__painRefreshAvatarBlobUrls();
+            }
+            const avatarSet = window.__painAvatarBlobUrls;
+            if (pref && avatarSet && avatarSet.has(pref)) {
+              return { ok: false, err: "rejected-avatar-blob" };
+            }
             const dlArr = Array.isArray(window.__painCapturedDownloadBlobs) ? window.__painCapturedDownloadBlobs : [];
-            const vidArr = Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs : [];
             const mapHit = pref && window.__painBlobMap ? window.__painBlobMap.get(pref) : null;
             let hit = null;
             if (pref) {
               if (mapHit?.blob && mapHit.blob.size > 8192) {
                 hit = mapHit;
               } else {
-                hit =
-                  dlArr.find((x) => x && x.url === pref && x.blob && x.blob.size > 8192) ||
-                  vidArr.find((x) => x && x.url === pref && x.blob && x.blob.size > 8192) ||
-                  null;
+                hit = dlArr.find((x) => x && x.url === pref && x.blob && x.blob.size > 8192) || null;
               }
               if (!hit) return { ok: false, err: "preferred-blob-not-found" };
             } else {
+              // When no exact URL is passed, ONLY accept Blobs explicitly downloaded via <a download>.click()!
               for (let i = dlArr.length - 1; i >= 0; i--) {
-                if (dlArr[i]?.blob && dlArr[i].blob.size > 8192) {
-                  hit = dlArr[i];
+                const cand = dlArr[i];
+                if (cand?.blob && cand.blob.size > 8192 && !(avatarSet && avatarSet.has(cand.url))) {
+                  hit = cand;
                   break;
                 }
               }
-              if (!hit) {
-                for (let i = vidArr.length - 1; i >= 0; i--) {
-                  if (vidArr[i]?.blob && vidArr[i].blob.size > 8192) {
-                    hit = vidArr[i];
-                    break;
-                  }
-                }
-              }
             }
-            if (!hit || !hit.blob) return { ok: false, err: dlArr.length || vidArr.length ? "captured-blob-empty" : "no-captured-blobs" };
+            if (!hit || !hit.blob) return { ok: false, err: dlArr.length ? "captured-blob-empty" : "no-captured-download-blobs" };
             window[key] = hit.blob;
             return { ok: true, size: hit.blob.size, mime: hit.type || hit.blob.type || "video/mp4", url: hit.url };
           },
@@ -2750,9 +2796,10 @@ class MusePainEngine {
           (parseInt(durMatch[2], 10) || 0) * 60 +
           (parseFloat(durMatch[3]) || 0)
         : 0;
-      return { valid: w > 0 && h > 0, w, h, dur };
+      const hasAudio = /Stream\s+#\d+:\d+[^\n]*Audio:/i.test(stderrTxt);
+      return { valid: w > 0 && h > 0, w, h, dur, hasAudio };
     } catch {
-      return { valid: false, w: 0, h: 0, dur: 0 };
+      return { valid: false, w: 0, h: 0, dur: 0, hasAudio: false };
     }
   }
 
@@ -2762,7 +2809,14 @@ class MusePainEngine {
         return false;
       }
       const meta = await this._probeVideoFileMeta(filePath);
-      return !!meta?.valid && meta.w > 0 && meta.h > 0;
+      if (!meta?.valid || meta.w <= 0 || meta.h <= 0) {
+        return false;
+      }
+      // Hard firewall against Muse's 480x480 square mascot avatar animations (real Muse deliverables are always >= 720p, e.g. 1280x720 / 720x1280+)
+      if ((meta.w === meta.h && meta.w <= 600) || Math.max(meta.w, meta.h) < 600) {
+        return false;
+      }
+      return true;
     } catch {
       return false;
     }
@@ -2931,9 +2985,9 @@ class MusePainEngine {
         })
         .catch(() => {});
 
-      const clickDownloadInDom = async () =>
+      const clickDownloadInDom = async (preferCoordsOnlyForMenu = false) =>
         page
-          .evaluate(() => {
+          .evaluate((coordsOnlyMenu) => {
             const allBubbles = Array.from(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')).filter(
               (b) =>
                 !b.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]') &&
@@ -3041,12 +3095,15 @@ class MusePainEngine {
                   el.tagName !== "A" && r.width > 2 && r.height > 2
                     ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
                     : { x: null, y: null };
+                if (isMenuItem && coordsOnlyMenu && Number.isFinite(coords.x) && Number.isFinite(coords.y)) {
+                  return { clicked: true, coordsOnly: true, x: coords.x, y: coords.y, isMenuItem: true };
+                }
                 el.click();
                 return { clicked: true, x: coords.x, y: coords.y, isMenuItem };
               }
             }
             return null;
-          })
+          }, preferCoordsOnlyForMenu)
           .catch(() => null);
 
       // Hover the video wrapper / last agent message via real CDP mouse so Muse's hover-only "Download video" toolbar mounts cleanly
@@ -3177,9 +3234,13 @@ class MusePainEngine {
           await new Promise((r) => setTimeout(r, 350));
         }
 
-        let hit = await clickDownloadInDom();
+        let hit = await clickDownloadInDom(true);
         if (hit && hit.isMenuItem && Number.isFinite(hit.x) && Number.isFinite(hit.y)) {
-          await new Promise((r) => setTimeout(r, 220));
+          if (hit.coordsOnly) {
+            await page.mouse.move(hit.x, hit.y).catch(() => {});
+            await page.mouse.click(hit.x, hit.y).catch(() => {});
+          }
+          await new Promise((r) => setTimeout(r, 240));
           const menuStillOpen = await page
             .evaluate(() => {
               const m = document.querySelector('[role="menu"]');
@@ -3189,7 +3250,7 @@ class MusePainEngine {
             })
             .catch(() => false);
           if (menuStillOpen) {
-            await page.mouse.click(hit.x, hit.y).catch(() => {});
+            await clickDownloadInDom(false);
           }
         }
         return hit;
@@ -3198,17 +3259,9 @@ class MusePainEngine {
       if (videoCapture) {
         videoCapture.deliverableReady = true;
       }
-      await page
-        .evaluate(() => {
-          window.__painAllowBlobCapture = true;
-        })
-        .catch(() => {});
 
       const dlBlobCountBefore = await page
         .evaluate(() => (Array.isArray(window.__painCapturedDownloadBlobs) ? window.__painCapturedDownloadBlobs.length : 0))
-        .catch(() => 0);
-      const blobCountBefore = await page
-        .evaluate(() => (Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs.length : 0))
         .catch(() => 0);
       const dlCountBefore = await page
         .evaluate(() => (Array.isArray(window.__painCapturedDownloads) ? window.__painCapturedDownloads.length : 0))
@@ -3291,14 +3344,11 @@ class MusePainEngine {
           try { fs.unlinkSync(dstPath); } catch {}
         }
 
-        // 2) Check if clicking Save/Download captured an <a download href="blob:..."> Blob or URL.createObjectURL Blob (survives synchronous revokeObjectURL!)
-        const blobCounts = await page
-          .evaluate(() => ({
-            dlBlob: Array.isArray(window.__painCapturedDownloadBlobs) ? window.__painCapturedDownloadBlobs.length : 0,
-            vidBlob: Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs.length : 0
-          }))
-          .catch(() => ({ dlBlob: 0, vidBlob: 0 }));
-        if (blobCounts.dlBlob > dlBlobCountBefore || blobCounts.vidBlob > blobCountBefore) {
+        // 2) Check if clicking Save/Download captured an explicit <a download href="blob:..."> Blob (survives synchronous revokeObjectURL, immune to avatar loops!)
+        const dlBlobCountNow = await page
+          .evaluate(() => (Array.isArray(window.__painCapturedDownloadBlobs) ? window.__painCapturedDownloadBlobs.length : 0))
+          .catch(() => 0);
+        if (dlBlobCountNow > dlBlobCountBefore) {
           try {
             const res = await this._streamCapturedWindowBlobToFile(page, dstPath);
             if (await this._verifyValidMp4File(dstPath)) return res;
@@ -3340,14 +3390,15 @@ class MusePainEngine {
           }
         }
 
-        // If DOM click on non-menu button didn't start any download after 1.5s, click its coordinates via trusted CDP mouse
+        // If DOM click on a NON-menu button didn't start any download after 1.5s, click its coordinates via trusted CDP mouse
+        // (NEVER fire on menu items because the Radix menu already closed and clicking (x,y) hits the Lightbox backdrop!)
         if (
           !triedMouseDlFallback &&
+          !clickedMeta.isMenuItem &&
           !isBusySaving &&
           Date.now() - startWaitAt > 1500 &&
           files.length === 0 &&
-          blobCounts.dlBlob === dlBlobCountBefore &&
-          blobCounts.vidBlob === blobCountBefore &&
+          dlBlobCountNow === dlBlobCountBefore &&
           dlInfo.len === dlCountBefore &&
           (videoCapture?.urls?.length || 0) === urlCountBefore &&
           Number.isFinite(clickedMeta.x) &&
@@ -3448,19 +3499,26 @@ class MusePainEngine {
         errors.push("pageFetch:invalid-mp4");
       } catch (e1) {
         errors.push(`pageFetch:${e1.message}`);
+        if (/^blob:/i.test(u)) {
+          try {
+            const res = await this._streamCapturedWindowBlobToFile(page, dstPath, u);
+            if (await this._verifyValidMp4File(dstPath)) return res;
+            try { fs.unlinkSync(dstPath); } catch {}
+            errors.push("blobMap:invalid-mp4");
+          } catch (e1b) {
+            errors.push(`blobMap:${e1b.message}`);
+          }
+        }
       }
     }
 
-    // Strategy 1b: Live JS Blob captured via URL.createObjectURL hook (if exact blob: URL was already revoked!)
-    if (isPlaceholder || /^blob:/i.test(srcUrl)) {
-      try {
-        const res = await this._streamCapturedWindowBlobToFile(page, dstPath, isPlaceholder ? "" : srcUrl);
-        if (await this._verifyValidMp4File(dstPath)) return res;
-        try { fs.unlinkSync(dstPath); } catch {}
-        errors.push("capBlob:invalid-mp4");
-      } catch (e0b) {
-        errors.push(`capBlob:${e0b.message}`);
-      }
+    // Strategy 1b: Explicit <a download> Blob already captured in window.__painCapturedDownloadBlobs
+    try {
+      const res = await this._streamCapturedWindowBlobToFile(page, dstPath, isPlaceholder ? "" : /^blob:/i.test(srcUrl) ? srcUrl : "");
+      if (await this._verifyValidMp4File(dstPath)) return res;
+      try { fs.unlinkSync(dstPath); } catch {}
+    } catch (e0b) {
+      if (!isPlaceholder) errors.push(`capBlob:${e0b.message}`);
     }
 
     // Strategy 2: Direct Node.js HTTP stream with account cookies (handles CORS-restricted CDN URLs & /api/video-proxy)
@@ -3480,10 +3538,22 @@ class MusePainEngine {
       }
     }
 
-    // Strategy 3: Open lazy video card / Media Lightbox and re-query live DOM <video> + network captures
+    // Strategy 3: Open lazy video card / Media Lightbox and wait up to 4.5s for Lightbox <video src="blob:..."> to mount over Noise
     try {
       await this._tryOpenLazyVideoCard(page, videoCapture);
-      await new Promise((r) => setTimeout(r, 1800));
+      let latestSrc = "";
+      for (let poll = 0; poll < 9; poll++) {
+        await new Promise((r) => setTimeout(r, 500));
+        const latestAtts = this._filterVideoAttachments(await this._collectPageAttachments(page));
+        const last = latestAtts[latestAtts.length - 1];
+        const candSrc =
+          (last ? last.vSrc || last.src || "" : "") ||
+          (videoCapture?.urls?.length ? videoCapture.urls[videoCapture.urls.length - 1] : "");
+        if (candSrc && !this._isMuseAvatarOrUiUrl(candSrc)) {
+          latestSrc = candSrc;
+          break;
+        }
+      }
 
       if (videoCapture?.buffers?.size > 0) {
         const buffersArr = Array.from(videoCapture.buffers.values());
@@ -3497,28 +3567,25 @@ class MusePainEngine {
         }
       }
 
-      try {
-        const res = await this._streamCapturedWindowBlobToFile(page, dstPath);
-        if (await this._verifyValidMp4File(dstPath)) return res;
-        try { fs.unlinkSync(dstPath); } catch {}
-      } catch {}
-
-      const latestAtts = this._filterVideoAttachments(await this._collectPageAttachments(page));
-      const last = latestAtts[latestAtts.length - 1];
-      const latestSrc =
-        (last ? last.vSrc || last.src || "" : "") ||
-        (videoCapture?.urls?.length ? videoCapture.urls[videoCapture.urls.length - 1] : "");
-      if (latestSrc && !candidateUrls.includes(latestSrc)) {
+      if (latestSrc) {
         try {
           const res = await this._fetchPageUrlToFile(page, latestSrc, dstPath);
           if (await this._verifyValidMp4File(dstPath)) return res;
           try { fs.unlinkSync(dstPath); } catch {}
         } catch {
-          const cookiesNow =
-            freshCookies || (await this._harvestCookiesFromPage(page).catch(() => null))?.cookies || account?.cookies || {};
-          const res = await this._downloadHttpDirectToFile(latestSrc, dstPath, cookiesNow);
-          if (await this._verifyValidMp4File(dstPath)) return res;
-          try { fs.unlinkSync(dstPath); } catch {}
+          if (/^blob:/i.test(latestSrc)) {
+            try {
+              const res = await this._streamCapturedWindowBlobToFile(page, dstPath, latestSrc);
+              if (await this._verifyValidMp4File(dstPath)) return res;
+              try { fs.unlinkSync(dstPath); } catch {}
+            } catch {}
+          } else {
+            const cookiesNow =
+              freshCookies || (await this._harvestCookiesFromPage(page).catch(() => null))?.cookies || account?.cookies || {};
+            const res = await this._downloadHttpDirectToFile(latestSrc, dstPath, cookiesNow);
+            if (await this._verifyValidMp4File(dstPath)) return res;
+            try { fs.unlinkSync(dstPath); } catch {}
+          }
         }
       }
     } catch (e3) {
@@ -3654,6 +3721,16 @@ class MusePainEngine {
           .catch(() => []);
         for (const s of allDomVidSrcsBefore) baselineSources.add(s);
 
+        await page
+          .evaluate(() => {
+            if (typeof window.__painRefreshAvatarBlobUrls === "function") {
+              window.__painRefreshAvatarBlobUrls();
+            }
+            window.__painCapturedDownloadBlobs = [];
+            window.__painCapturedDownloads = [];
+          })
+          .catch(() => {});
+
         videoCapture.urls.length = 0;
         videoCapture.wsDeliverableUrls.length = 0;
         videoCapture.buffers.clear();
@@ -3674,7 +3751,17 @@ class MusePainEngine {
           } else {
             await this._clearAttachments(page, signal);
           }
-          videoCapture.urls.length = 0;
+          await page
+          .evaluate(() => {
+            if (typeof window.__painRefreshAvatarBlobUrls === "function") {
+              window.__painRefreshAvatarBlobUrls();
+            }
+            window.__painCapturedDownloadBlobs = [];
+            window.__painCapturedDownloads = [];
+          })
+          .catch(() => {});
+
+        videoCapture.urls.length = 0;
           videoCapture.wsDeliverableUrls.length = 0;
           videoCapture.buffers.clear();
           videoCapture.deliverableReady = false;
@@ -3765,15 +3852,23 @@ class MusePainEngine {
               return (parseInt(m[1], 10) || 0) * 60 + (parseInt(m[2], 10) || 0);
             };
             const deliverableLblRe =
-              /open\s+video|play\s+video|view\s+video\s+full\s*screen|video\s+duration\s*:|mở\s+video|phát\s+video|thời\s+lượng\s+video|開啟影片|播放影片|影片長度|打开视频|播放视频|视频时长|فتح الفيديو|تشغيل الفيديو|open\s+file|open\s+media|preview\s+of.*\.(?:mp4|webm|mov)|\b[\w.-]+\.(?:mp4|webm|mov)\b/i;
+              /open\s+(?:animated\s+)?video|play\s+video|view\s+video\s+full\s*screen|video\s+duration\s*:|mở\s+video|phát\s+video|thời\s+lượng\s+video|開啟影片|播放影片|影片長度|打开视频|播放视频|视频时长|فتح الفيديو|تشغيل الفيديو|open\s+file|open\s+media|preview\s+of.*\.(?:mp4|webm|mov)|\b[\w.-]+\.(?:mp4|webm|mov)\b/i;
 
             for (const b of agentBubblesAfterUser) {
               const bTxt = (b.innerText || "").trim();
               const dSec = parseDur(bTxt);
               const hasMp4ArtifactText = /\b[\w.-]+\.(?:mp4|webm|mov)\b/i.test(bTxt) && !/ffmpeg|running|executing/i.test(bTxt);
-              const hasVideoWrapper = !!b.querySelector('[data-hatch-video-wrapper="true"]');
+              const hasVideoWrapper =
+                b.getAttribute("data-hatch-video-wrapper") === "true" ||
+                !!b.querySelector('[data-hatch-video-wrapper="true"]');
+              const selfLbl = [
+                b.getAttribute("aria-label") || "",
+                b.getAttribute("title") || "",
+                b.getAttribute("data-testid") || ""
+              ].join(" ");
               const hasOpenVideoBtn =
                 hasVideoWrapper ||
+                deliverableLblRe.test(selfLbl) ||
                 Array.from(b.querySelectorAll("button, [role=button], a")).some((el) => {
                   const lbl = [
                     el.getAttribute("aria-label") || "",
@@ -3829,8 +3924,16 @@ class MusePainEngine {
               return dr.width > 120 && dr.height > 80;
             });
             const isLightboxOpen = !!openDlg;
+            const hasLightboxMountedVideo =
+              isLightboxOpen &&
+              Array.from(openDlg.querySelectorAll("video")).some((v) => {
+                const s = v.currentSrc || v.src || v.getAttribute("src") || "";
+                return !!s && v.getAttribute("data-hatch-media-owner") !== "avatar-layer";
+              });
             const isLightboxLoading =
-              isLightboxOpen && /loading\s+video|loading\s+preview|preparing|đang\s+tải/i.test(openDlg.innerText || "");
+              isLightboxOpen &&
+              (!hasLightboxMountedVideo ||
+                /loading\s+video|loading\s+preview|preparing|đang\s+tải/i.test(openDlg.innerText || ""));
 
             const hasDownloadBtn = Array.from(
               document.querySelectorAll("a[download], button, [role=button], [role=menuitem]")
@@ -3857,21 +3960,24 @@ class MusePainEngine {
                 inDlg ||
                 (() => {
                   const b = el.closest('div[class*="hatch-chat-groupable-bubble"]');
-                  return !!(b && (deliverableLblRe.test(b.innerText || "") || b.querySelector('[data-hatch-video-wrapper="true"]')));
+                  return !!(
+                    b &&
+                    (deliverableLblRe.test(b.innerText || "") ||
+                      b.getAttribute("data-hatch-video-wrapper") === "true" ||
+                      b.querySelector('[data-hatch-video-wrapper="true"]'))
+                  );
                 })();
               return (
                 /download\s*video|tải\s*video|下载视频|下載影片|تنزيل الفيديو/i.test(lbl) ||
                 (inDelivBub && /\b(?:download|tải\s*xuống|tải|下载|下載|تنزيل)\b/i.test(lbl)) ||
-                (inDlg &&
-                  (/^(?:save|save\s+(?:video|file|media)|lưu(?:\s+video)?|保存|حفظ)$/i.test(cleanTxt) ||
-                    /more\s+options/i.test(ariaLbl || titleLbl))) ||
+                (inDlg && /^(?:save|save\s+(?:video|file|media)|lưu(?:\s+video)?|保存|حفظ)$/i.test(cleanTxt)) ||
                 (el.tagName === "A" && el.hasAttribute("download"))
               );
             });
 
-            const capturedBlobCount =
-              (Array.isArray(window.__painCapturedDownloadBlobs) ? window.__painCapturedDownloadBlobs.length : 0) +
-              (Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs.length : 0);
+            const capturedBlobCount = Array.isArray(window.__painCapturedDownloadBlobs)
+              ? window.__painCapturedDownloadBlobs.length
+              : 0;
             const dlArr = Array.isArray(window.__painCapturedDownloads) ? window.__painCapturedDownloads : [];
             const capturedDlHref = dlArr.length > 0 ? dlArr[dlArr.length - 1].href || "" : "";
 
@@ -3927,10 +4033,17 @@ class MusePainEngine {
             const nonDeliverableVideoSrcs = Array.from(document.querySelectorAll("video"))
               .filter((v) => {
                 const isExplicitAvatar =
+                  v.getAttribute("data-hatch-media-owner") === "avatar-layer" ||
                   v.hasAttribute("data-hatch-avatar-layer") ||
                   v.hasAttribute("data-hatch-avatar-slot") ||
                   v.getAttribute("aria-hidden") === "true" ||
-                  !!v.closest('[data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"]');
+                  !!v.closest(
+                    '[data-hatch-avatar-interaction], [data-hatch-avatar-stage], [data-hatch-avatar-host], [class*="hatch-muse-charm"], [class*="status-avatar"], [aria-hidden="true"]'
+                  ) ||
+                  (v.videoWidth > 0 &&
+                    v.videoHeight > 0 &&
+                    ((v.videoWidth === v.videoHeight && v.videoWidth <= 600) ||
+                      Math.max(v.videoWidth, v.videoHeight) < 600));
                 if (isExplicitAvatar) return true;
                 if (
                   v.closest(
@@ -4107,13 +4220,13 @@ class MusePainEngine {
             }
           }
 
-          // While Lightbox is actively showing "Loading video", wait up to 12s for <video src> to mount before using native Download button!
-          const waitingForLightboxMount = st.isLightboxOpen && st.isLightboxLoading && lightboxLoadWaitMs < 12000;
+          // While Lightbox is streaming <video src="blob:..."> over Noise (takes 1-15s under 20-tab load), wait up to 22s before falling back to native Save menu!
+          const waitingForLightboxMount = st.isLightboxOpen && st.isLightboxLoading && lightboxLoadWaitMs < 22000;
           if (
             newVideoAtts.length === 0 &&
             !isBusyGenerating &&
             !waitingForLightboxMount &&
-            (st.hasDownloadBtn || cardOpenClicks >= 3 || lightboxLoadWaitMs >= 6000)
+            (st.hasDownloadBtn || cardOpenClicks >= 4 || lightboxLoadWaitMs >= 22000)
           ) {
             foundAtt = {
               tid: "lazy-video-card",
@@ -4347,7 +4460,7 @@ class MusePainEngine {
               cardOpenClicks += 1;
               await this._tryOpenLazyVideoCard(page, videoCapture);
             }
-            const waitingForLightboxMount = st.isLightboxOpen && st.isLightboxLoading && lightboxLoadWaitMs < 12000;
+            const waitingForLightboxMount = st.isLightboxOpen && st.isLightboxLoading && lightboxLoadWaitMs < 22000;
             if (
               waitElapsed > 5500 &&
               !waitingForLightboxMount &&
@@ -4543,7 +4656,7 @@ class MusePainEngine {
                     "-i",
                     dstPath,
                     "-vf",
-                    `scale=${targetW}:${targetH}:flags=lanczos`,
+                    `scale=${targetW}:${targetH}:flags=lanczos,setsar=1`,
                     "-threads",
                     "4",
                     "-c:v",
@@ -4574,6 +4687,12 @@ class MusePainEngine {
           }
         }
       }
+
+      // Invalidate any stale cached JPEG thumbnail if this deterministic filename existed from an earlier run
+      try {
+        const staleThumb = path.join(path.dirname(outputDir), ".meta", "thumbs", `${filename}.jpg`);
+        if (fs.existsSync(staleThumb)) fs.unlinkSync(staleThumb);
+      } catch {}
 
       let savedPath = dstPath;
       if (customSaveDir && path.resolve(customSaveDir) !== path.resolve(outputDir)) {
@@ -5315,9 +5434,11 @@ class MusePainEngine {
         fs.mkdirSync(thumbsDir, { recursive: true });
         const thumbPath = path.join(thumbsDir, `${rawFile}.jpg`);
 
-        if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 512) {
+        const videoStat = fs.statSync(videoPath);
+        const thumbStat = fs.existsSync(thumbPath) ? fs.statSync(thumbPath) : null;
+        if (thumbStat && thumbStat.size > 512 && thumbStat.mtimeMs >= videoStat.mtimeMs) {
           res.setHeader("Content-Type", "image/jpeg");
-          res.setHeader("Cache-Control", "public, max-age=86400");
+          res.setHeader("Cache-Control", "no-cache");
           return fs.createReadStream(thumbPath).pipe(res);
         }
 
@@ -5348,7 +5469,7 @@ class MusePainEngine {
         await inFlightThumbs.get(thumbPath);
         if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 512) {
           res.setHeader("Content-Type", "image/jpeg");
-          res.setHeader("Cache-Control", "public, max-age=86400");
+          res.setHeader("Cache-Control", "no-cache");
           return fs.createReadStream(thumbPath).pipe(res);
         }
         return res.status(404).end();
