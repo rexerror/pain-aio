@@ -496,17 +496,22 @@ function registerIpcHandlers() {
       } catch {}
       const launcherExe = path.join(APP_ROOT, "PAIN-AiO.exe");
       if (fs.existsSync(launcherExe)) {
-        spawn(launcherExe, [], {
-          cwd: APP_ROOT,
-          detached: true,
-          stdio: "ignore"
-        }).unref();
+        spawn(
+          "cmd.exe",
+          ["/d", "/s", "/c", `ping 127.0.0.1 -n 2 > nul & start "" "${launcherExe}"`],
+          {
+            cwd: APP_ROOT,
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true
+          }
+        ).unref();
       } else {
         app.relaunch();
       }
       setTimeout(() => {
         app.exit(0);
-      }, 150);
+      }, 80);
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err.message };
