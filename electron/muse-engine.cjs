@@ -550,39 +550,144 @@ function buildMuseVideoPrompt({ prompt, aspectRatio = "9:16", resolution = "", h
   return parts.join(" ");
 }
 
-const ATT_JS = `(function(){
-  var list = []; var seen = new Set();
-  function addEl(el, tid){
-    if(!el || seen.has(el)) return;
-    seen.add(el);
-    if(el.closest('form, nav, aside, [data-testid*="status-panel"], [data-testid*="side-chats"], [class*=chat-user-bubble], [class*="group/msg"]')) return;
-    var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);
-    var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);
-    var isVid = (tid || '').includes('video') || !!v;
-    var primary = isVid ? (v || img) : (img || v);
-    var src = primary ? (primary.currentSrc || primary.src || '') : '';
-    if(src && !seen.has(src)){
-      seen.add(src);
-      list.push({
-        tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),
-        hasVideo: !!v,
-        hasImg: !!img,
-        src: src,
-        vSrc: v ? (v.currentSrc || v.src || '') : '',
-        iSrc: img ? (img.currentSrc || img.src || '') : '',
-        dur: (v && Number.isFinite(v.duration) && v.duration > 0) ? v.duration : 0,
-        w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,
-        h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0
-      });
+function collectMuseAttachmentsInDom() {
+  const list = [];
+  const seenEls = new Set();
+  const seenSrcs = new Set();
+
+  function isExcludedChrome(el) {
+    if (!el || !el.closest) return true;
+    // IMPORTANT: Never exclude [class*="group/msg"] or [class*="group/message"] because Muse wraps agent video messages in .group/msg!
+    if (
+      el.closest(
+        'form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"], [class*="chat-user-bubble"]'
+      )
+    ) {
+      return true;
     }
+    return false;
   }
-  document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').forEach(function(a){ addEl(a, a.getAttribute('data-testid')); });
-  document.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video').forEach(function(m){
-    var s = m.currentSrc || m.src || '';
-    if(s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');
+
+  function isAvatarVideo(v, src) {
+    if (!v) return false;
+    const s = String(src || "");
+    if (/\/videos\/avatars\/|avatar|emoji/i.test(s)) return true;
+    const p1 = v.parentElement;
+    const p2 = p1 ? p1.parentElement : null;
+    const cls = [v.className || "", (p1 && p1.className) || "", (p2 && p2.className) || ""].join(" ");
+    if (/landing-rebus-avatar|avatar/i.test(cls)) return true;
+    if (v.getAttribute("aria-hidden") === "true" && /rounded-full/.test(cls)) return true;
+    if (/rounded-full/.test(cls)) {
+      const vw = v.videoWidth || 0;
+      const vh = v.videoHeight || 0;
+      if (vw > 0 && vw === vh && vw <= 520) return true;
+      const r = v.getBoundingClientRect();
+      if (r.width > 0 && Math.abs(r.width - r.height) <= 4 && r.width <= 180) return true;
+    }
+    return false;
+  }
+
+  function getVideoSrc(v) {
+    if (!v) return "";
+    let s = v.currentSrc || v.src || v.getAttribute("src") || "";
+    if (!s) {
+      const srcEl = v.querySelector("source[src]");
+      if (srcEl) s = srcEl.src || srcEl.getAttribute("src") || "";
+    }
+    if (v.preload === "none") {
+      try {
+        v.preload = "metadata";
+        v.load();
+      } catch {}
+    }
+    return s;
+  }
+
+  function isVideoUrlLike(u) {
+    if (!u) return false;
+    let dec = u;
+    try {
+      dec = decodeURIComponent(u);
+    } catch {}
+    if (/\.(mp4|webm|mov|m4v)(?:[?#&]|$)/i.test(u) || /\.(mp4|webm|mov|m4v)(?:[?#&]|$)/i.test(dec)) return true;
+    if (/\/api\/(?:video-proxy|session\/fileserver-read)/i.test(u) && /\.(mp4|webm|mov|m4v)|video/i.test(dec)) {
+      return true;
+    }
+    return false;
+  }
+
+  function addRecord(el, tid, v, img, customHref) {
+    if (!el || seenEls.has(el) || isExcludedChrome(el)) return;
+    seenEls.add(el);
+    const vSrc = getVideoSrc(v) || (isVideoUrlLike(customHref) ? customHref : "");
+    let iSrc = img ? img.currentSrc || img.src || img.getAttribute("src") || "" : "";
+    if (iSrc && /avatar|emoji/i.test(iSrc)) iSrc = "";
+    if (v && isAvatarVideo(v, vSrc)) return;
+    const isVid = !!v || !!vSrc || String(tid || "").toLowerCase().includes("video");
+    const src = vSrc || iSrc || customHref || "";
+    if (!src || seenSrcs.has(src)) return;
+    seenSrcs.add(src);
+    list.push({
+      tid: tid || (el.getAttribute && el.getAttribute("data-testid")) || (isVid ? "video" : "image"),
+      hasVideo: !!v || !!vSrc,
+      hasImg: !!img && !isVid,
+      src,
+      vSrc,
+      iSrc,
+      dur: v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0,
+      w: v ? v.videoWidth || 0 : img ? img.naturalWidth || 0 : 0,
+      h: v ? v.videoHeight || 0 : img ? img.naturalHeight || 0 : 0
+    });
+  }
+
+  // 1) Explicit attachment / fullscreen video containers
+  document
+    .querySelectorAll(
+      '[data-testid^="hatch-chat-attachment-presentation-"], [data-hatch-video-fullscreen], [data-testid*="attachment"], [data-testid*="artifact"]'
+    )
+    .forEach((a) => {
+      if (isExcludedChrome(a)) return;
+      const v = a.querySelector("video") || (a.tagName === "VIDEO" ? a : null);
+      const img = a.querySelector("img") || (a.tagName === "IMG" ? a : null);
+      const lnk = a.querySelector("a[href]");
+      addRecord(a, a.getAttribute("data-testid") || "attachment", v, img, lnk ? lnk.href : "");
+    });
+
+  // 2) ALL <video> elements in the main chat thread (catches standalone & new Tailwind v4 video cards)
+  document.querySelectorAll("video").forEach((v) => {
+    if (isExcludedChrome(v)) return;
+    const vSrc = getVideoSrc(v);
+    if (isAvatarVideo(v, vSrc)) return;
+    addRecord(v.parentElement || v, "chat-video", v, null, "");
   });
+
+  // 3) Downloadable video links (<a href="...mp4"> or /api/session/fileserver-read?path=...mp4)
+  document.querySelectorAll("a[href]").forEach((a) => {
+    if (isExcludedChrome(a)) return;
+    const href = a.href || a.getAttribute("href") || "";
+    if (
+      isVideoUrlLike(href) ||
+      (a.hasAttribute("download") && /mp4|webm|mov|video/i.test(href + " " + (a.getAttribute("download") || "")))
+    ) {
+      addRecord(a, "video-link", null, null, href);
+    }
+  });
+
+  // 4) Agent bubble images (for static-image modality detection)
+  document
+    .querySelectorAll(
+      'div[class*="hatch-agent-bubble-bg"] img, div[class*="chat-agent-bubble"] img, div[class*="hatch-chat-groupable-bubble"] img'
+    )
+    .forEach((img) => {
+      if (isExcludedChrome(img)) return;
+      const s = img.currentSrc || img.src || "";
+      if (s && !/avatar|emoji|logo|icon/i.test(s)) {
+        addRecord(img.parentElement || img, "agent-image", null, img, "");
+      }
+    });
+
   return list;
-})()`;
+}
 
 class MusePainEngine {
   constructor(userDataDir) {
@@ -1661,16 +1766,31 @@ class MusePainEngine {
       .catch(() => {});
   }
 
+  async _collectPageAttachments(page) {
+    return (await page.evaluate(collectMuseAttachmentsInDom).catch(() => [])) || [];
+  }
+
+  _isVideoUrlLike(u = "") {
+    if (!u) return false;
+    let dec = u;
+    try {
+      dec = decodeURIComponent(u);
+    } catch {}
+    if (/\.(mp4|webm|mov|m4v)(?:[?#&]|$)/i.test(u) || /\.(mp4|webm|mov|m4v)(?:[?#&]|$)/i.test(dec)) return true;
+    if (/\/api\/(?:video-proxy|session\/fileserver-read)/i.test(u) && /\.(mp4|webm|mov|m4v)|video/i.test(dec)) return true;
+    return false;
+  }
+
   _filterVideoAttachments(atts = []) {
     return atts.filter((a) => {
       const hasVideo = !!a.hasVideo;
       const src = a.src || "";
       const vSrc = a.vSrc || "";
-      return hasVideo || !!vSrc || /\.(mp4|webm|mov)(\?|$)/i.test(src);
+      return hasVideo || !!vSrc || this._isVideoUrlLike(src);
     });
   }
 
-  async _extractBlobToFile(page, srcUrl, dstPath) {
+  async _fetchPageUrlToFile(page, srcUrl, dstPath) {
     const slotKey = `__painBlob_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
     const chunkSize = 4 * 1024 * 1024;
     try {
@@ -1678,11 +1798,15 @@ class MusePainEngine {
         async (u, key) => {
           try {
             if (!u) return { ok: false, err: "no-media-src" };
-            const r = await fetch(u);
+            const resolved = u.startsWith("blob:") || u.startsWith("data:") ? u : new URL(u, window.location.origin).href;
+            const opts = resolved.startsWith("blob:") || resolved.startsWith("data:") ? {} : { credentials: "include" };
+            const r = await fetch(resolved, opts);
             if (!r.ok) return { ok: false, err: "media-http-" + r.status };
+            const ct = (r.headers.get("content-type") || "").toLowerCase();
+            if (ct.includes("text/html")) return { ok: false, err: "unexpected-html-response" };
             const b = await r.blob();
             window[key] = b;
-            return { ok: true, mime: b.type || "", size: b.size, url: u };
+            return { ok: true, mime: b.type || ct || "", size: b.size, url: resolved };
           } catch (e) {
             return { ok: false, err: String(e) };
           }
@@ -1691,7 +1815,7 @@ class MusePainEngine {
         slotKey
       );
 
-      if (!meta?.ok || !meta.size || meta.size <= 0) {
+      if (!meta?.ok || !meta.size || meta.size <= 1024) {
         throw new Error(meta?.err || "empty-video-blob");
       }
 
@@ -1743,6 +1867,182 @@ class MusePainEngine {
         }, slotKey)
         .catch(() => {});
     }
+  }
+
+  async _downloadHttpDirectToFile(srcUrl, dstPath, cookies = {}) {
+    if (!srcUrl || /^blob:|^data:/i.test(srcUrl)) {
+      throw new Error("not-http-url");
+    }
+    const targetUrl = srcUrl.startsWith("/") ? `https://muse.ai${srcUrl}` : srcUrl;
+    const u = new URL(targetUrl);
+    const isMuseHost = /(?:^|\.)muse\.ai$/i.test(u.hostname);
+    const cookieHdr = isMuseHost
+      ? Object.entries(cookies || {})
+          .filter(([, v]) => !!v)
+          .map(([k, v]) => `${k}=${v}`)
+          .join("; ")
+      : "";
+
+    const resp = await fetch(targetUrl, {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+        Referer: "https://muse.ai/",
+        ...(cookieHdr ? { Cookie: cookieHdr } : {})
+      },
+      signal: AbortSignal.timeout(90000)
+    });
+    if (!resp.ok) {
+      throw new Error(`direct-http-${resp.status}`);
+    }
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("text/html")) {
+      throw new Error("direct-http-html-response");
+    }
+    const ab = await resp.arrayBuffer();
+    const buf = Buffer.from(ab);
+    if (buf.length < 2048) {
+      throw new Error("direct-http-too-small");
+    }
+    const tmpPath = `${dstPath}.http.part`;
+    fs.writeFileSync(tmpPath, buf);
+    fs.renameSync(tmpPath, dstPath);
+    return { size: buf.length, mime: ct };
+  }
+
+  async _triggerNativeBrowserVideoDownload(page, dstPath) {
+    const dlDir = `${dstPath}_cdpdl_${Date.now()}`;
+    fs.mkdirSync(dlDir, { recursive: true });
+    const client = await page.target().createCDPSession();
+    try {
+      await client
+        .send("Browser.setDownloadBehavior", {
+          behavior: "allow",
+          downloadPath: dlDir,
+          eventsEnabled: true
+        })
+        .catch(async () => {
+          await client.send("Page.setDownloadBehavior", {
+            behavior: "allow",
+            downloadPath: dlDir
+          });
+        });
+
+      // Hover over the latest video / message card so hover-only action buttons mount, then click Download video
+      const clicked = await page
+        .evaluate(() => {
+          const vids = Array.from(document.querySelectorAll("video")).filter(
+            (v) =>
+              !v.closest('form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"]') &&
+              !/\/videos\/avatars\/|avatar/i.test(v.currentSrc || v.src || "")
+          );
+          const lastVid = vids[vids.length - 1];
+          if (lastVid) {
+            const msgWrap = lastVid.closest('[class*="group/msg"], [class*="group/message"]') || lastVid.parentElement;
+            if (msgWrap) {
+              msgWrap.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+              msgWrap.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+            }
+            lastVid.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+            lastVid.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+          }
+
+          const dlCandidates = Array.from(document.querySelectorAll("a[download], button, [role=button], a[href]")).filter(
+            (el) => !el.closest('form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"]')
+          );
+          for (let i = dlCandidates.length - 1; i >= 0; i--) {
+            const el = dlCandidates[i];
+            const label = [
+              el.getAttribute("aria-label") || "",
+              el.getAttribute("title") || "",
+              el.getAttribute("data-testid") || "",
+              el.innerText || ""
+            ]
+              .join(" ")
+              .trim();
+            if (
+              /download\s*video|tải\s*video|tải\s*xuống|下载视频|^download$/i.test(label) ||
+              (el.tagName === "A" && el.hasAttribute("download"))
+            ) {
+              el.click();
+              return "clicked-download-btn";
+            }
+          }
+          return "";
+        })
+        .catch(() => "");
+
+      if (!clicked) {
+        throw new Error("no-download-button-found");
+      }
+
+      const tEnd = Date.now() + 28000;
+      while (Date.now() < tEnd) {
+        await new Promise((r) => setTimeout(r, 450));
+        const files = fs.readdirSync(dlDir);
+        const finished = files.find(
+          (f) => !f.endsWith(".crdownload") && !f.endsWith(".tmp") && fs.statSync(path.join(dlDir, f)).size > 4096
+        );
+        if (finished) {
+          fs.copyFileSync(path.join(dlDir, finished), dstPath);
+          return { size: fs.statSync(dstPath).size, mime: "video/mp4" };
+        }
+      }
+      throw new Error("native-download-timeout");
+    } finally {
+      await client.detach().catch(() => {});
+      try {
+        fs.rmSync(dlDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  async _extractBlobToFile(page, srcUrl, dstPath, account = null) {
+    const errors = [];
+
+    // Strategy 1: In-page fetch with credentials: 'include' (handles Blob URLs & same-origin /api/session/fileserver-read)
+    try {
+      return await this._fetchPageUrlToFile(page, srcUrl, dstPath);
+    } catch (e1) {
+      errors.push(`pageFetch:${e1.message}`);
+    }
+
+    // Strategy 2: Direct Node.js HTTP stream with account cookies (handles CORS-restricted CDN URLs & /api/video-proxy)
+    try {
+      const freshCookies = (await this._harvestCookiesFromPage(page).catch(() => null))?.cookies || account?.cookies || {};
+      return await this._downloadHttpDirectToFile(srcUrl, dstPath, freshCookies);
+    } catch (e2) {
+      errors.push(`directHttp:${e2.message}`);
+    }
+
+    // Strategy 3: Re-query latest <video> src from live DOM (in case React swapped transient blob: for final URL)
+    try {
+      await new Promise((r) => setTimeout(r, 1000));
+      const latestAtts = this._filterVideoAttachments(await this._collectPageAttachments(page));
+      const last = latestAtts[latestAtts.length - 1];
+      const latestSrc = last ? last.vSrc || last.src || "" : "";
+      if (latestSrc && latestSrc !== srcUrl) {
+        try {
+          return await this._fetchPageUrlToFile(page, latestSrc, dstPath);
+        } catch {
+          const freshCookies = (await this._harvestCookiesFromPage(page).catch(() => null))?.cookies || account?.cookies || {};
+          return await this._downloadHttpDirectToFile(latestSrc, dstPath, freshCookies);
+        }
+      }
+    } catch (e3) {
+      errors.push(`refreshDom:${e3.message}`);
+    }
+
+    // Strategy 4: Trigger Muse.ai's native "Download video" button via CDP Browser.setDownloadBehavior
+    try {
+      return await this._triggerNativeBrowserVideoDownload(page, dstPath);
+    } catch (e4) {
+      errors.push(`nativeDl:${e4.message}`);
+    }
+
+    throw new Error(`Không tải được file video từ Muse.ai (${errors.join(" | ")})`);
   }
 
   async _runSingleSideChatAttempt({
@@ -1824,7 +2124,7 @@ class MusePainEngine {
           await this._clearAttachments(page, signal);
         }
 
-        const attsBefore = (await page.evaluate(ATT_JS).catch(() => [])) || [];
+        const attsBefore = await this._collectPageAttachments(page);
         attsBeforeCount = attsBefore.length;
         const matchingBefore = this._filterVideoAttachments(attsBefore);
         matchingBeforeCount = matchingBefore.length;
@@ -1882,12 +2182,12 @@ class MusePainEngine {
         await sleep(650, signal);
         await this._scrollBottom(page);
 
-        const atts = (await page.evaluate(ATT_JS).catch(() => [])) || [];
+        const atts = await this._collectPageAttachments(page);
         const matchingAtts = this._filterVideoAttachments(atts);
         const newVideoAtts = [];
         const seenResolved = new Set();
         for (const a of matchingAtts) {
-          const checkSrc = a.vSrc || (/\.(mp4|webm|mov)(\?|$)/i.test(a.src || "") ? a.src : "");
+          const checkSrc = a.vSrc || (this._isVideoUrlLike(a.src || "") ? a.src : "");
           if (checkSrc && !baselineSources.has(checkSrc) && !seenResolved.has(checkSrc)) {
             seenResolved.add(checkSrc);
             newVideoAtts.push({ ...a, resolvedSrc: checkSrc });
@@ -1902,22 +2202,25 @@ class MusePainEngine {
           .evaluate(() => {
             const allBubbles = Array.from(
               document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')
-            ).filter((b) => !b.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]'));
+            ).filter(
+              (b) =>
+                !b.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]') &&
+                !b.parentElement?.closest('div[class*="hatch-chat-groupable-bubble"]')
+            );
 
             let lastUserIdx = -1;
             allBubbles.forEach((b, idx) => {
               const cls = b.className || "";
               const txt = (b.innerText || "").trim();
-              const isAgent = /hatch-agent-bubble-bg/.test(cls);
-              const hasMedia = !!b.querySelector('video, img, [data-testid^="hatch-chat-attachment-presentation-"]');
-              if (!isAgent && !hasMedia && (/^You:\s/i.test(txt) || /chat-user-bubble/.test(cls) || txt.length > 0)) {
+              const isUser = /chat-user-bubble/.test(cls) || (!/hatch-agent-bubble-bg|chat-agent-bubble/.test(cls) && /^You:\s/i.test(txt));
+              if (isUser) {
                 lastUserIdx = idx;
               }
             });
 
             const agentBubblesAfterUser = allBubbles
               .slice(lastUserIdx + 1)
-              .filter((b) => /hatch-agent-bubble-bg/.test(b.className || ""));
+              .filter((b) => !/chat-user-bubble/.test(b.className || ""));
 
             const replyTexts = agentBubblesAfterUser
               .map((b) => (b.innerText || "").trim())
@@ -1926,12 +2229,21 @@ class MusePainEngine {
             const lastReplyTxt = replyTexts.length ? replyTexts[replyTexts.length - 1] : "";
             const fullReplyTxt = replyTexts.join("\n");
 
+            const composerRoot =
+              document.querySelector("textarea")?.closest("form") ||
+              document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]')?.closest("form") ||
+              document.querySelector("form");
             const isComposerStopBtn = (el) => {
-              if (!el) return false;
-              if (el.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]')) return false;
+              if (!el || el.offsetParent === null) return false;
+              if (el.closest('[data-testid*="status-panel"], [data-testid*="side-chats"], video, [data-hatch-video-fullscreen]')) {
+                return false;
+              }
+              const tid = (el.getAttribute("data-testid") || "").toLowerCase();
+              if (tid === "hatch-composer-stop-button" || tid.includes("composer-stop")) return true;
               const al = (el.getAttribute("aria-label") || "").trim();
-              if (/^stop\s+task$/i.test(al)) return false;
-              return true;
+              if (/^stop\s+task$/i.test(al) || /playback|video|audio|mute|share|call|record/i.test(al)) return false;
+              if (composerRoot && composerRoot.contains(el)) return true;
+              return /^(?:stop\s+generating|stop\s+response)$/i.test(al);
             };
             const hasStop = Array.from(
               document.querySelectorAll(
@@ -1954,31 +2266,29 @@ class MusePainEngine {
         const hasStop = !!st.stop;
 
         if (att) {
+          const checkSrc = att.resolvedSrc;
+          if (checkSrc === stableSrc) {
+            stableN += 1;
+          } else {
+            stableSrc = checkSrc;
+            stableN = 0;
+          }
+
           if (!isMultiClipRequest && !requestedRes) {
-            const checkSrc = att.resolvedSrc;
             if ((att.w || 0) > 0 && (att.h || 0) > 0) {
               foundAtt = att;
               break;
-            }
-            if (checkSrc === stableSrc) {
-              stableN += 1;
-            } else {
-              stableSrc = checkSrc;
-              stableN = 0;
             }
             if (stableN >= 1) {
               foundAtt = att;
               break;
             }
           } else if (!isMultiClipRequest && requestedRes) {
-            // For 4K / 2K / 1080p requests:
-            // If Muse already attached a video meeting the target resolution and stopped, take it immediately;
-            // otherwise wait until Muse finishes its turn (!hasStop) so we don't cut off an in-progress 4K export!
             const bestResAtt = [...newVideoAtts].sort(
               (a, b) => (b.w || 0) * (b.h || 0) - (a.w || 0) * (a.h || 0)
             )[0] || att;
             const maxSide = Math.max(bestResAtt.w || 0, bestResAtt.h || 0);
-            if (maxSide >= requestedRes.longSide - 64 && !hasStop) {
+            if (maxSide >= requestedRes.longSide - 64 && (!hasStop || stableN >= 6)) {
               foundAtt = bestResAtt;
               break;
             }
@@ -1990,16 +2300,19 @@ class MusePainEngine {
               }
             } else {
               noStopWithVideoTicks = 0;
+              // Safety net: if the generated video src has been completely stable for ~8s, take it even if a stop indicator lingered
+              if (stableN >= 12) {
+                foundAtt = bestResAtt;
+                break;
+              }
             }
           } else {
             // For >10s requests (e.g. 20s):
-            // 1) If Muse already produced a stitched video with duration >= requestedSec - 2, take it immediately!
             const stitchedHit = [...newVideoAtts].reverse().find((x) => (x.dur || 0) >= requestedSec - 2);
-            if (stitchedHit && !hasStop) {
+            if (stitchedHit && (!hasStop || stableN >= 10)) {
               foundAtt = stitchedHit;
               break;
             }
-            // 2) While Muse is still actively generating clip 2 / running ffmpeg (hasStop === true), keep waiting!
             if (!hasStop) {
               noStopWithVideoTicks += 1;
               if (noStopWithVideoTicks >= 3) {
@@ -2019,6 +2332,7 @@ class MusePainEngine {
           }
         } else {
           noStopWithVideoTicks = 0;
+          stableN = 0;
         }
 
         // 1) Immediate Quota / Refusal detection on agent reply AFTER user bubble (only when no video was generated!)
@@ -2111,7 +2425,21 @@ class MusePainEngine {
             }
           } else {
             txtStable = 0;
-            if (Date.now() - postStopSince > 25000) {
+            const waitElapsed = Date.now() - postStopSince;
+            if (waitElapsed > 3500 && waitElapsed < 9000) {
+              // If Muse finished replying with a lazy/collapsed video preview card, expand/mount it
+              await page
+                .evaluate(() => {
+                  const btns = Array.from(
+                    document.querySelectorAll('button[aria-label*="Play" i], [role="button"][aria-label*="video" i]')
+                  ).filter(
+                    (b) => !b.closest('form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"]')
+                  );
+                  if (btns.length > 0) btns[btns.length - 1].click();
+                })
+                .catch(() => {});
+            }
+            if (waitElapsed > 25000) {
               const err = new Error(`[${account.name}] Muse đã kết thúc phản hồi nhưng không đính kèm file video.`);
               err.isRetryableSideChat = true;
               throw err;
@@ -2120,6 +2448,17 @@ class MusePainEngine {
         } else {
           txtStable = 0;
           postStopSince = null;
+        }
+      }
+
+      if (!foundAtt) {
+        // Final DOM sweep before failing
+        const finalAtts = this._filterVideoAttachments(await this._collectPageAttachments(page));
+        for (const a of finalAtts) {
+          const checkSrc = a.vSrc || (this._isVideoUrlLike(a.src || "") ? a.src : "");
+          if (checkSrc && !baselineSources.has(checkSrc)) {
+            foundAtt = { ...a, resolvedSrc: checkSrc };
+          }
         }
       }
 
@@ -2143,7 +2482,7 @@ class MusePainEngine {
         try {
           for (let i = 0; i < foundMultiAtts.length; i++) {
             const pPath = path.join(outputDir, `_part_${Date.now()}_${i}.mp4`);
-            await this._extractBlobToFile(page, foundMultiAtts[i].resolvedSrc, pPath);
+            await this._extractBlobToFile(page, foundMultiAtts[i].resolvedSrc, pPath, account);
             partPaths.push(pPath);
           }
           const listContent = partPaths
@@ -2192,7 +2531,7 @@ class MusePainEngine {
           } catch {}
         }
       } else {
-        await this._extractBlobToFile(page, foundAtt.resolvedSrc, dstPath);
+        await this._extractBlobToFile(page, foundAtt.resolvedSrc, dstPath, account);
       }
 
       // If prompt explicitly requested 4K / 2K / 1080p and the video returned by Muse's base generator is lower resolution,
