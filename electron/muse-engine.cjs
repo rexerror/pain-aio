@@ -80,6 +80,7 @@ const HARD_SYSTEM_QUOTA_RE = new RegExp(
   "you['’]?ve\\s+reached\\s+your\\s+usage\\s+limit" +
   "|upgrade\\s+now\\s+or\\s+invite\\s+friends\\s+to\\s+get\\s+more\\s+muse\\s+tokens" +
   "|your\\s+full\\s+weekly\\s+usage\\s+will\\s+reset" +
+  "|no\\s+remaining\\s+usage" +
   "|video_daily_budget_exhausted|daily_budget_exhausted",
   "i"
 );
@@ -580,7 +581,7 @@ function collectMuseAttachmentsInDom() {
       dec = decodeURIComponent(s);
     } catch {}
     const re =
-      /\/videos\/avatars\/|workspace\/avatars\/|assets\/avatar|generate_avatar|-(?:working|making_something|connecting|waiting_for_subagents|idle|resume)\.(?:mp4|webm|mov)|hatch_(?:connecting|working)|jollybot|avatar|emoji|mascot/i;
+      /\/videos\/avatars\/|workspace\/avatars\/|assets\/avatar|generate_avatar|video_variants|-(?:working|making_something|connecting|waiting_for_subagents|idle|resume)\.(?:mp4|webm|mov)|hatch_(?:connecting|working)|jollybot|avatar|emoji|mascot/i;
     return re.test(s) || re.test(dec);
   }
 
@@ -737,12 +738,122 @@ function collectMuseAttachmentsInDom() {
     return false;
   }
 
+  function normalizeDomDeliverableUrl(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    let s = raw.trim().replace(/\\u0026/gi, "&").replace(/\\\//g, "/");
+    if (!s || /^data:/i.test(s) || isMuseAvatarOrUiUrl(s)) return "";
+    if (/^sandbox:\/\//i.test(s)) {
+      let p = s.slice(10).split(/[?#]/)[0] || "";
+      try { p = decodeURIComponent(p); } catch {}
+      p = p.replace(/^\/+/, "").replace(/\/{2,}/g, "/");
+      if (/^(?:artifacts|your_files)\//i.test(p)) p = "workspace/" + p;
+      if (/^workspace\/(?:artifacts|your_files|goals)\//i.test(p) && /\.(mp4|webm|mov|m4v)$/i.test(p)) {
+        return "https://muse.ai/api/session/fileserver-read?path=" + encodeURIComponent(p);
+      }
+      return "";
+    }
+    const bareWs = s.match(/^(?:\/)?(workspace\/(?:artifacts|your_files|goals)\/[^\s"'<>]+\.(?:mp4|webm|mov|m4v))(?:[?#].*)?$/i);
+    if (bareWs) {
+      return "https://muse.ai/api/session/fileserver-read?path=" + encodeURIComponent(bareWs[1]);
+    }
+    if (/\/api\/session\/fileserver-read/i.test(s) || /\/api\/video-proxy/i.test(s)) {
+      return s.startsWith("/") ? "https://muse.ai" + s : s;
+    }
+    if (/^https?:\/\//i.test(s) && /\.(mp4|webm|mov|m4v)(?:[?#&]|$)/i.test(s) && !/\/_next\/static\//i.test(s)) {
+      return s;
+    }
+    return "";
+  }
+
+  function extractFiberDeliverableUrls(rootEl) {
+    const out = [];
+    if (!rootEl) return out;
+    const seenUrls = new Set();
+    const seenObjs = new Set();
+    let visitedObjCount = 0;
+
+    const pushCandidate = (val) => {
+      if (typeof val !== "string" || val.length < 6 || val.length > 2048) return;
+      if (!/(?:\.(?:mp4|webm|mov|m4v)|sandbox:\/\/|fileserver-read|video-proxy|workspace\/(?:artifacts|your_files|goals))/i.test(val)) {
+        return;
+      }
+      const norm = normalizeDomDeliverableUrl(val);
+      if (norm && !seenUrls.has(norm)) {
+        seenUrls.add(norm);
+        out.push(norm);
+      }
+    };
+
+    const scanObj = (obj, depth) => {
+      if (!obj || depth > 4 || visitedObjCount > 80) return;
+      if (typeof obj === "string") {
+        pushCandidate(obj);
+        return;
+      }
+      if (typeof obj !== "object") return;
+      if (seenObjs.has(obj)) return;
+      if (typeof Node !== "undefined" && obj instanceof Node) return;
+      if (typeof Window !== "undefined" && obj instanceof Window) return;
+      seenObjs.add(obj);
+      visitedObjCount += 1;
+
+      if (Array.isArray(obj)) {
+        for (let i = 0; i < Math.min(obj.length, 25); i++) {
+          scanObj(obj[i], depth + 1);
+        }
+        return;
+      }
+      // If React element, inspect only its props shallowly (do not recurse _owner)
+      if (obj.$$typeof && obj.props) {
+        scanObj(obj.props, depth + 1);
+        return;
+      }
+      const keys = Object.keys(obj);
+      for (let i = 0; i < Math.min(keys.length, 32); i++) {
+        const k = keys[i];
+        if (k === "children" || k === "_owner" || k === "return" || k === "stateNode") continue;
+        try {
+          scanObj(obj[k], depth + 1);
+        } catch {}
+      }
+    };
+
+    const nodes = [
+      rootEl,
+      ...Array.from(rootEl.querySelectorAll("button, [role=button], a, img, video, div")).slice(0, 35)
+    ];
+    for (const node of nodes) {
+      if (!node || visitedObjCount > 80) break;
+      const ownKeys = Object.keys(node);
+      for (const k of ownKeys) {
+        if (k.startsWith("__reactProps$")) {
+          scanObj(node[k], 0);
+        } else if (k.startsWith("__reactFiber$")) {
+          let fib = node[k];
+          for (let step = 0; fib && step < 8 && visitedObjCount <= 80; step++) {
+            if (fib.memoizedProps) scanObj(fib.memoizedProps, 0);
+            if (fib.pendingProps && fib.pendingProps !== fib.memoizedProps) scanObj(fib.pendingProps, 0);
+            fib = fib.return;
+            if (fib && fib.stateNode instanceof Node && rootEl !== fib.stateNode && !rootEl.contains(fib.stateNode) && !fib.stateNode.contains(rootEl)) {
+              break;
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }
+
   function addRecord(el, tid, v, img, customHref) {
-    if (!el || seenEls.has(el) || isExcludedChrome(el) || !isAfterLastUser(el)) return;
-    seenEls.add(el);
-    if (customHref && isMuseAvatarOrUiUrl(customHref)) customHref = "";
+    if (!el || isExcludedChrome(el) || !isAfterLastUser(el)) return;
     const tidStr = String(tid || "").toLowerCase();
-    const isExplicitVideoLink = tidStr === "video-link";
+    const isFiberRec = tidStr === "fiber-video";
+    if (!isFiberRec) {
+      if (seenEls.has(el)) return;
+      seenEls.add(el);
+    }
+    if (customHref && isMuseAvatarOrUiUrl(customHref)) customHref = "";
+    const isExplicitVideoLink = tidStr === "video-link" || isFiberRec;
     let dataUrl = "";
     if (el.getAttribute) {
       const cand = el.getAttribute("data-video-src") || el.getAttribute("data-src") || el.getAttribute("data-url") || "";
@@ -809,7 +920,24 @@ function collectMuseAttachmentsInDom() {
     }
   });
 
-  // 4) Agent bubble images (for static-image modality detection — NEVER count poster thumbnails inside video cards!)
+  // 4) Extract deliverable video URLs directly from React Fiber props on lazy video / .mp4 cards
+  document
+    .querySelectorAll(
+      'div[class*="hatch-chat-groupable-bubble"], [data-testid^="hatch-chat-attachment-presentation-"], [data-testid*="attachment"], [data-testid*="artifact"]'
+    )
+    .forEach((b) => {
+      if (isExcludedChrome(b) || !isAfterLastUser(b)) return;
+      const bTxt = b.innerText || "";
+      if (!isVideoCardContainer(b) && !/\b[\w.-]+\.(?:mp4|webm|mov|m4v)\b/i.test(bTxt)) return;
+      const fiberUrls = extractFiberDeliverableUrls(b);
+      for (const fu of fiberUrls) {
+        if (fu && !seenSrcs.has(fu)) {
+          addRecord(b, "fiber-video", null, null, fu);
+        }
+      }
+    });
+
+  // 5) Agent bubble images (for static-image modality detection — NEVER count poster thumbnails inside video cards!)
   document
     .querySelectorAll(
       'div[class*="hatch-agent-bubble-bg"] img, div[class*="chat-agent-bubble"] img, div[class*="hatch-chat-groupable-bubble"] img'
@@ -1652,6 +1780,24 @@ class MusePainEngine {
       })
       .catch(() => {});
 
+    const alreadyClean = await page
+      .evaluate(() => {
+        const bubbles = Array.from(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')).filter(
+          (b) => !b.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]')
+        );
+        const atts = Array.from(
+          document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]')
+        ).filter((a) => !a.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]'));
+        return (
+          window.location.pathname === "/thread/new" &&
+          !!document.querySelector("textarea") &&
+          bubbles.length === 0 &&
+          atts.length === 0
+        );
+      })
+      .catch(() => false);
+    if (alreadyClean) return;
+
     const pt = await page
       .evaluate(() => {
         const b =
@@ -1984,7 +2130,7 @@ class MusePainEngine {
       dec = decodeURIComponent(s);
     } catch {}
     const re =
-      /\/videos\/avatars\/|workspace\/avatars\/|assets\/avatar|generate_avatar|-(?:working|making_something|connecting|waiting_for_subagents|idle|resume)\.(?:mp4|webm|mov)|hatch_(?:connecting|working)|jollybot|avatar|emoji|mascot/i;
+      /\/videos\/avatars\/|workspace\/avatars\/|assets\/avatar|generate_avatar|video_variants|-(?:working|making_something|connecting|waiting_for_subagents|idle|resume)\.(?:mp4|webm|mov)|hatch_(?:connecting|working)|jollybot|avatar|emoji|mascot/i;
     return re.test(s) || re.test(dec);
   }
 
@@ -2017,13 +2163,108 @@ class MusePainEngine {
     return false;
   }
 
+  _normalizeMuseDeliverableUrl(rawUrl = "") {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    let s = rawUrl.trim().replace(/\\u0026/gi, "&").replace(/\\\//g, "/");
+    if (!s || /^data:/i.test(s) || this._isMuseAvatarOrUiUrl(s)) return "";
+    if (/^sandbox:\/\//i.test(s)) {
+      let p = s.slice(10).split(/[?#]/)[0] || "";
+      try {
+        p = decodeURIComponent(p);
+      } catch {}
+      p = p.replace(/^\/+/, "").replace(/\/{2,}/g, "/");
+      if (/^(?:artifacts|your_files)\//i.test(p)) p = "workspace/" + p;
+      if (/^workspace\/(?:artifacts|your_files|goals)\//i.test(p) && /\.(?:mp4|webm|mov|m4v)$/i.test(p)) {
+        return `https://muse.ai/api/session/fileserver-read?path=${encodeURIComponent(p)}`;
+      }
+      return "";
+    }
+    const bareWs = s.match(
+      /^(?:\/)?(workspace\/(?:artifacts|your_files|goals)\/[^\s"'<>\\]+\.(?:mp4|webm|mov|m4v))(?:[?#].*)?$/i
+    );
+    if (bareWs) {
+      return `https://muse.ai/api/session/fileserver-read?path=${encodeURIComponent(bareWs[1])}`;
+    }
+    if (/\/api\/session\/fileserver-read/i.test(s)) {
+      let dec = s;
+      try {
+        dec = decodeURIComponent(s);
+      } catch {}
+      if (this._isMuseAvatarOrUiUrl(dec)) return "";
+      if (!/\.(?:mp4|webm|mov|m4v)/i.test(dec)) return "";
+      return s.startsWith("/") ? `https://muse.ai${s}` : s;
+    }
+    if (/\/api\/video-proxy/i.test(s)) {
+      return s.startsWith("/") ? `https://muse.ai${s}` : s;
+    }
+    if (
+      /^https?:\/\//i.test(s) &&
+      /\.(?:mp4|webm|mov|m4v)(?:[?#&]|$)/i.test(s) &&
+      !/\/_next\/static\//i.test(s)
+    ) {
+      return s;
+    }
+    return "";
+  }
+
   async _installPageVideoCapture(page) {
     const capture = {
       active: false,
       deliverableReady: false,
       urls: [],
+      wsDeliverableUrls: [],
       buffers: new Map()
     };
+
+    const scanTextForDeliverableUrls = (txt) => {
+      if (!capture.active || !txt || typeof txt !== "string") return;
+      if (
+        txt.indexOf(".mp4") === -1 &&
+        txt.indexOf(".webm") === -1 &&
+        txt.indexOf(".mov") === -1 &&
+        txt.indexOf("video-proxy") === -1 &&
+        txt.indexOf("fileserver-read") === -1 &&
+        txt.indexOf("sandbox://") === -1
+      ) {
+        return;
+      }
+      const patterns = [
+        /sandbox:\/\/[^\s"'\\<>`]+/gi,
+        /(?:\/)?workspace\/(?:artifacts|your_files|goals)\/[^\s"'\\<>`]+?\.(?:mp4|webm|mov|m4v)/gi,
+        /\/api\/session\/fileserver-read\?[^\s"'\\<>`]+/gi,
+        /\/api\/video-proxy\?[^\s"'\\<>`]+/gi,
+        /https?:\/\/[^\s"'\\<>`]+?\.(?:mp4|webm|mov|m4v)(?:\?[^\s"'\\<>`]*)?/gi
+      ];
+      for (const re of patterns) {
+        for (const m of txt.matchAll(re)) {
+          const norm = this._normalizeMuseDeliverableUrl(m[0]);
+          if (norm) {
+            if (!capture.wsDeliverableUrls.includes(norm)) {
+              capture.wsDeliverableUrls.push(norm);
+              if (capture.wsDeliverableUrls.length > 16) capture.wsDeliverableUrls.shift();
+            }
+            if (!capture.urls.includes(norm)) {
+              capture.urls.push(norm);
+            }
+          }
+        }
+      }
+    };
+
+    try {
+      const wsCdp = await page.createCDPSession();
+      await wsCdp.send("Network.enable").catch(() => {});
+      wsCdp.on("Network.webSocketFrameReceived", (ev) => {
+        try {
+          if (capture.active && typeof ev?.response?.payloadData === "string") {
+            scanTextForDeliverableUrls(ev.response.payloadData);
+          }
+        } catch {}
+      });
+      page.once("close", () => {
+        wsCdp.detach().catch(() => {});
+      });
+    } catch {}
 
     await page
       .evaluateOnNewDocument(() => {
@@ -2118,13 +2359,23 @@ class MusePainEngine {
         ) {
           return;
         }
-        // Before deliverableReady flips true (i.e. while Muse is still generating), ONLY accept explicit workspace/artifacts deliverable URLs!
+        // Before deliverableReady flips true (i.e. while Muse is still generating), ONLY accept explicit workspace/artifacts deliverable URLs or JSON/WS streams!
+        const headers = resp.headers() || {};
+        const ct = String(headers["content-type"] || "").toLowerCase();
+        if (ct.includes("json") || ct.includes("event-stream")) {
+          if (!/\/_next\//i.test(u) && /^https:\/\/(?:[^/]+\.)?muse\.ai\//i.test(u)) {
+            const clJson = parseInt(headers["content-length"] || "0", 10) || 0;
+            if (clJson < 2 * 1024 * 1024) {
+              const txt = await resp.text().catch(() => "");
+              if (txt) scanTextForDeliverableUrls(txt);
+            }
+          }
+          return;
+        }
         if (!capture.deliverableReady && !this._isExplicitDeliverableVideoUrl(u)) {
           return;
         }
-        const headers = resp.headers() || {};
-        const ct = String(headers["content-type"] || "").toLowerCase();
-        if (ct.includes("text/") || ct.includes("json") || ct.includes("javascript") || ct.startsWith("image/")) {
+        if (ct.includes("text/") || ct.includes("javascript") || ct.startsWith("image/")) {
           return;
         }
         const isVideoResp =
@@ -2285,8 +2536,24 @@ class MusePainEngine {
           return Boolean(lastUserBubble.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
         };
 
+        const isToolbarControl = (el) => {
+          const al = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+          const txt = (el.innerText || "").trim();
+          const tid = (el.getAttribute("data-testid") || "").toLowerCase();
+          if (tid.includes("copy") || tid.includes("reply") || tid.includes("delete") || tid.includes("more")) {
+            return true;
+          }
+          if (/^(?:reply|copy|copy\s+response|more|more\s+options|delete|pop\s+turn|tùy\s+chọn|sao\s+chép|trả\s+lời|xóa)$/i.test(al || txt)) {
+            return true;
+          }
+          if (/more\s+options|pop\s+turn|copy\s+response/i.test(al)) return true;
+          return false;
+        };
+
         // Priority 1: Explicit "Open video" / "Play video" / "View video full screen" / "Video duration:" or .mp4 File/Artifact buttons
-        const btnCandidates = Array.from(document.querySelectorAll("button, [role=button], a")).filter(isAfterLastUser);
+        const btnCandidates = Array.from(document.querySelectorAll("button, [role=button], a")).filter(
+          (el) => isAfterLastUser(el) && !isToolbarControl(el)
+        );
         let chosen = null;
         for (let i = btnCandidates.length - 1; i >= 0; i--) {
           const b = btnCandidates[i];
@@ -2327,37 +2594,52 @@ class MusePainEngine {
           });
           const vb = deliverables[deliverables.length - 1];
           if (vb) {
-            chosen =
-              vb.querySelector("button, [role=button], a[href], [class*='cursor-pointer'], img") ||
-              vb.firstElementChild ||
-              vb;
+            const innerOpen = Array.from(vb.querySelectorAll('[aria-label*="Open video" i], [aria-label*="Play video" i]')).find(
+              (el) => !isToolbarControl(el)
+            );
+            const innerPoster = vb.querySelector("img, [class*='cursor-pointer']");
+            const innerAction = Array.from(vb.querySelectorAll("button, [role=button], a[href]")).find(
+              (el) => !isToolbarControl(el) && !/download/i.test(el.getAttribute("aria-label") || el.innerText || "")
+            );
+            chosen = innerOpen || innerPoster || innerAction || vb.firstElementChild || vb;
           }
         }
 
         if (!chosen) return null;
         try {
-          chosen.scrollIntoView({ block: "center", inline: "nearest" });
-        } catch {}
-        // Click synchronously inside DOM so background/unfocused tabs never miss mouse hit-testing!
-        try {
-          chosen.click();
-          return { found: true, domClicked: true };
+          chosen.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
         } catch {}
         const r = chosen.getBoundingClientRect();
-        if (r.width > 2 && r.height > 2) {
-          return {
-            found: true,
-            x: Math.round(r.left + r.width / 2),
-            y: Math.round(r.top + r.height / 2)
-          };
-        }
-        return null;
+        const coords =
+          r.width > 2 && r.height > 2
+            ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+            : { x: null, y: null };
+        // Try synchronous DOM click first, AND still return exact viewport coordinates for verified CDP click fallback
+        try {
+          chosen.click();
+        } catch {}
+        return { found: true, x: coords.x, y: coords.y };
       })
       .catch(() => null);
 
     if (!target?.found) return false;
     if (target.alreadyOpen) return true;
-    if (allowMouseFallback && !target.domClicked && Number.isFinite(target.x) && Number.isFinite(target.y)) {
+
+    await new Promise((r) => setTimeout(r, 220));
+    const isNowOpen = await page
+      .evaluate(() => {
+        const openDlgs = Array.from(
+          document.querySelectorAll('[role="dialog"], dialog[open], [data-hatch-video-fullscreen]')
+        );
+        for (const dlg of openDlgs) {
+          const dr = dlg.getBoundingClientRect();
+          if (dr.width > 120 && dr.height > 80) return true;
+        }
+        return false;
+      })
+      .catch(() => false);
+
+    if (!isNowOpen && Number.isFinite(target.x) && Number.isFinite(target.y)) {
       await page.mouse.click(target.x, target.y).catch(() => {});
     }
     return true;
@@ -2614,11 +2896,17 @@ class MusePainEngine {
             }
 
             const dlCandidates = Array.from(
-              document.querySelectorAll("a[download], button, [role=button], a[href]")
-            ).filter(isAfterLastUserOrDialog);
+              document.querySelectorAll('a[download], button, [role="button"], [role="menuitem"], [role="option"], a[href]')
+            ).filter((el) => {
+              if (el.getAttribute("role") === "menuitem" || el.getAttribute("role") === "option") {
+                return !el.closest('[data-testid*="landing-app-download"]');
+              }
+              return isAfterLastUserOrDialog(el);
+            });
 
             for (let i = dlCandidates.length - 1; i >= 0; i--) {
               const el = dlCandidates[i];
+              if (el.closest('[data-testid*="landing-app-download"]')) continue;
               const label = [
                 el.getAttribute("aria-label") || "",
                 el.getAttribute("title") || "",
@@ -2627,22 +2915,94 @@ class MusePainEngine {
               ]
                 .join(" ")
                 .trim();
+              if (/download\s+app|tải\s*ứng\s*dụng/i.test(label)) continue;
               const inDeliverableScope = !!el.closest(
                 '[role="dialog"], dialog, [data-hatch-video-fullscreen], [data-testid*="attachment"], [data-testid*="artifact"]'
               );
+              const isMenuItemDl =
+                (el.getAttribute("role") === "menuitem" || el.getAttribute("role") === "option") &&
+                /\b(?:download|tải\s*xuống|tải|下载|下載|تنزيل)\b/i.test(label);
               const isExplicitVideoDl =
                 /download\s*video|tải\s*video|下载视频|下載影片|تنزيل الفيديو/i.test(label) ||
                 (el.tagName === "A" && el.hasAttribute("download"));
               const isGenericDlInCard =
                 inDeliverableScope && /\b(?:download|tải\s*xuống|tải|下载|下載|تنزيل)\b/i.test(label);
-              if (isExplicitVideoDl || isGenericDlInCard) {
+              if (isExplicitVideoDl || isGenericDlInCard || isMenuItemDl) {
+                try {
+                  el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+                } catch {}
+                const r = el.getBoundingClientRect();
+                const coords =
+                  el.tagName !== "A" && r.width > 2 && r.height > 2
+                    ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+                    : { x: null, y: null };
                 el.click();
-                return "clicked-download-btn";
+                return { clicked: true, x: coords.x, y: coords.y };
               }
             }
-            return "";
+            return null;
           })
-          .catch(() => "");
+          .catch(() => null);
+
+      const tryOpenBubbleMoreMenuDownload = async () => {
+        const morePt = await page
+          .evaluate(() => {
+            const allBubbles = Array.from(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')).filter(
+              (b) =>
+                !b.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]') &&
+                !b.parentElement?.closest('div[class*="hatch-chat-groupable-bubble"]')
+            );
+            let lastUserBubble = null;
+            for (const b of allBubbles) {
+              const cls = b.className || "";
+              const txt = (b.innerText || "").trim();
+              if (/chat-user-bubble/.test(cls) || (!/hatch-agent-bubble-bg|chat-agent-bubble/.test(cls) && /^You:\s/i.test(txt))) {
+                lastUserBubble = b;
+              }
+            }
+            const agentBubbles = allBubbles.filter(
+              (b) => !lastUserBubble || Boolean(lastUserBubble.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+            );
+            const lastAgentBubble = agentBubbles[agentBubbles.length - 1];
+            if (lastAgentBubble) {
+              const wrap = lastAgentBubble.closest('[class*="group/msg"], [class*="group/message"]') || lastAgentBubble;
+              wrap.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+              wrap.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+            }
+            const btns = Array.from(document.querySelectorAll("button, [role=button]")).filter((el) => {
+              if (el.closest('form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"], [class*="chat-user-bubble"]')) {
+                return false;
+              }
+              if (lastUserBubble && !(lastUserBubble.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                return false;
+              }
+              const moreRe = /^(?:more\s+options|more|tùy\s+chọn(?:\s+khác)?|更多.*)$/i;
+              const al = (el.getAttribute("aria-label") || "").trim();
+              const tt = (el.getAttribute("title") || "").trim();
+              const it = (el.innerText || "").trim();
+              const tid = (el.getAttribute("data-testid") || "").toLowerCase();
+              return moreRe.test(al) || moreRe.test(tt) || moreRe.test(it) || tid.includes("more-options");
+            });
+            const target = btns[btns.length - 1];
+            if (!target) return null;
+            try { target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); } catch {}
+            const r = target.getBoundingClientRect();
+            target.click();
+            return r.width > 2 && r.height > 2
+              ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+              : { x: null, y: null };
+          })
+          .catch(() => null);
+        if (!morePt) return null;
+        await new Promise((r) => setTimeout(r, 400));
+        let hit = await clickDownloadInDom();
+        if (!hit && Number.isFinite(morePt.x) && Number.isFinite(morePt.y)) {
+          await page.mouse.click(morePt.x, morePt.y).catch(() => {});
+          await new Promise((r) => setTimeout(r, 400));
+          hit = await clickDownloadInDom();
+        }
+        return hit;
+      };
 
       if (videoCapture) {
         videoCapture.deliverableReady = true;
@@ -2662,23 +3022,47 @@ class MusePainEngine {
       const urlCountBefore = videoCapture?.urls?.length || 0;
 
       // Retry clickDownloadInDom up to 3 times spaced by 1600ms if Lightbox is still mounting ("Loading video")
-      let clicked = await clickDownloadInDom();
-      for (let retry = 0; !clicked && retry < 3; retry++) {
+      let clickedMeta = await clickDownloadInDom();
+      for (let retry = 0; !clickedMeta && retry < 3; retry++) {
         await this._tryOpenLazyVideoCard(page, videoCapture);
         await new Promise((r) => setTimeout(r, 1600));
-        clicked = await clickDownloadInDom();
+        clickedMeta = await clickDownloadInDom();
+      }
+      if (!clickedMeta) {
+        clickedMeta = await tryOpenBubbleMoreMenuDownload();
       }
 
-      if (!clicked) {
+      if (!clickedMeta) {
         throw new Error("no-download-button-found");
       }
 
-      const tEnd = Date.now() + 30000;
+      const startWaitAt = Date.now();
+      let tEnd = startWaitAt + 45000;
+      const hardMaxEnd = startWaitAt + 120000;
+      let lastPartialBytes = 0;
+      let lastPartialGrowthAt = startWaitAt;
+      let triedMouseDlFallback = false;
+
       while (Date.now() < tEnd) {
         await new Promise((r) => setTimeout(r, 450));
 
-        // 1) Check CDP download folder
+        // 1) Check CDP download folder (including active .crdownload progress extension up to 120s)
         const files = fs.readdirSync(dlDir);
+        const partialBytes = files
+          .filter((f) => f.endsWith(".crdownload") || f.endsWith(".tmp"))
+          .reduce((acc, f) => {
+            try {
+              return acc + fs.statSync(path.join(dlDir, f)).size;
+            } catch {
+              return acc;
+            }
+          }, 0);
+        if (partialBytes > lastPartialBytes) {
+          lastPartialBytes = partialBytes;
+          lastPartialGrowthAt = Date.now();
+          tEnd = Math.min(hardMaxEnd, Math.max(tEnd, Date.now() + 20000));
+        }
+
         const finished = files.find(
           (f) => !f.endsWith(".crdownload") && !f.endsWith(".tmp") && fs.statSync(path.join(dlDir, f)).size > 4096
         );
@@ -2703,12 +3087,16 @@ class MusePainEngine {
         }
 
         // 3) Check if clicking Download triggered HTMLAnchorElement.prototype.click with a fetchable href
-        const latestDlHref = await page
+        const dlInfo = await page
           .evaluate((prevCnt) => {
             const arr = Array.isArray(window.__painCapturedDownloads) ? window.__painCapturedDownloads : [];
-            return arr.length > prevCnt ? arr[arr.length - 1]?.href || "" : "";
+            return {
+              len: arr.length,
+              href: arr.length > prevCnt ? arr[arr.length - 1]?.href || "" : ""
+            };
           }, dlCountBefore)
-          .catch(() => "");
+          .catch(() => ({ len: dlCountBefore, href: "" }));
+        const latestDlHref = dlInfo.href || "";
         if (latestDlHref && !this._isMuseAvatarOrUiUrl(latestDlHref)) {
           try {
             const res = await this._fetchPageUrlToFile(page, latestDlHref, dstPath);
@@ -2723,6 +3111,21 @@ class MusePainEngine {
               try { fs.unlinkSync(dstPath); } catch {}
             } catch {}
           }
+        }
+
+        // If DOM click on button didn't start any download after 1.5s, click its coordinates via trusted CDP mouse
+        if (
+          !triedMouseDlFallback &&
+          Date.now() - startWaitAt > 1500 &&
+          files.length === 0 &&
+          blobCountNow === blobCountBefore &&
+          dlInfo.len === dlCountBefore &&
+          (videoCapture?.urls?.length || 0) === urlCountBefore &&
+          Number.isFinite(clickedMeta.x) &&
+          Number.isFinite(clickedMeta.y)
+        ) {
+          triedMouseDlFallback = true;
+          await page.mouse.click(clickedMeta.x, clickedMeta.y).catch(() => {});
         }
 
         // 4) Check if clicking "Download video" triggered an HTTP video response
@@ -3023,6 +3426,7 @@ class MusePainEngine {
         for (const s of allDomVidSrcsBefore) baselineSources.add(s);
 
         videoCapture.urls.length = 0;
+        videoCapture.wsDeliverableUrls.length = 0;
         videoCapture.buffers.clear();
         videoCapture.deliverableReady = false;
         videoCapture.active = true;
@@ -3042,6 +3446,7 @@ class MusePainEngine {
             await this._clearAttachments(page, signal);
           }
           videoCapture.urls.length = 0;
+          videoCapture.wsDeliverableUrls.length = 0;
           videoCapture.buffers.clear();
           videoCapture.deliverableReady = false;
           videoCapture.active = true;
@@ -3259,6 +3664,28 @@ class MusePainEngine {
               )
             ).some(isComposerStopBtn);
 
+            const hasStopTaskBtn = Array.from(
+              document.querySelectorAll(
+                'button[aria-label="Stop task" i], button[aria-label^="Stop task:" i], [aria-label*="Stop task" i]'
+              )
+            ).some((el) => {
+              if (!el || el.offsetParent === null) return false;
+              if (el.closest('[data-testid*="side-chats"]')) return false;
+              return true;
+            });
+            const hasWorkingStatusBadge = Array.from(
+              document.querySelectorAll('span, div, p, button, [role="status"]')
+            ).some((el) => {
+              if (!el || el.offsetParent === null || el.children.length > 2) return false;
+              if (el.closest('[data-testid*="side-chats"], [class*="chat-user-bubble"]')) return false;
+              const t = (el.innerText || "").trim();
+              if (t.length === 0 || t.length > 32) return false;
+              return /^(?:working\.{0,3}|responding\.{0,3}|making(?:\s+something)?\.{0,3}|waiting\s+for\s+agents\.{0,3}|in\s+progress)$/i.test(
+                t
+              );
+            });
+            const hasActiveVmTask = hasStopTaskBtn || hasWorkingStatusBadge;
+
             // Collect any non-deliverable / UI / avatar <video> srcs currently mounted so they get dynamically blacklisted
             const nonDeliverableVideoSrcs = Array.from(document.querySelectorAll("video"))
               .filter((v) => {
@@ -3285,6 +3712,7 @@ class MusePainEngine {
               txt: lastReplyTxt,
               fullReplyTxt: fullReplyTxt.slice(-900),
               stop: hasStop,
+              hasActiveVmTask,
               videoCardCount,
               maxCardDurSec,
               hasDownloadBtn,
@@ -3301,6 +3729,8 @@ class MusePainEngine {
         const curTxt = st.txt || "";
         const fullReplyTxt = st.fullReplyTxt || "";
         const hasStop = !!st.stop;
+        const hasActiveVmTask = !!st.hasActiveVmTask;
+        const isBusyGenerating = hasStop || hasActiveVmTask;
         const videoCardCount = st.videoCardCount || 0;
         const maxCardDurSec = st.maxCardDurSec || 0;
 
@@ -3312,12 +3742,13 @@ class MusePainEngine {
           }
         }
 
+        const WORKING_PHRASE_RE =
+          /(?:creating|generating|rendering|working\s+on|making|producing|preparing|putting\s+together|starting|stitching|concatenating)\b[^\n]{0,90}\b(?:video|clip|shot|scene|footage|animation|render|visual|deliverable|mp4|it|this|that|for\s+you|now)\b|(?:video|clip|shot|scene|footage|animation)\s+.*(?:now|moment|shortly)|(?:on\s+it|hang\s+tight|one\s+moment|just\s+a\s+moment|give\s+me\s+a\s+moment|right\s+away|let\s+me\s+(?:create|generate|render|make|produce))|sẽ\s+làm\s+ngay|đang\s+làm|đang\s+tạo|đang\s+xử\s+lý|正在/i;
+
         const isCurrentlyGeneratingOnly =
           videoCardCount === 0 &&
           !st.hasDownloadBtn &&
-          /(?:generating|creating|rendering|working\s+on|making|producing|preparing)\s+your\s+.*video|(?:generating|creating|rendering)\s+.*video\s+now/i.test(
-            curTxt
-          ) &&
+          (hasActiveVmTask || WORKING_PHRASE_RE.test(curTxt)) &&
           !/here['’]?s\s+your|here\s+is\s+your|video\s+is\s+ready|video\s+duration\s*:/i.test(curTxt);
 
         if (videoCardCount > 0 || st.hasDownloadBtn) {
@@ -3337,6 +3768,26 @@ class MusePainEngine {
             ) {
               seenResolved.add(checkSrc);
               list.push({ ...a, dur: a.dur || maxCardDurSec || 0, resolvedSrc: checkSrc });
+            }
+          }
+          for (const wsUrl of videoCapture.wsDeliverableUrls || []) {
+            if (
+              wsUrl &&
+              !this._isMuseAvatarOrUiUrl(wsUrl) &&
+              !baselineSources.has(wsUrl) &&
+              !seenResolved.has(wsUrl)
+            ) {
+              seenResolved.add(wsUrl);
+              list.push({
+                tid: "ws-deliverable",
+                hasVideo: true,
+                src: wsUrl,
+                vSrc: wsUrl,
+                resolvedSrc: wsUrl,
+                dur: maxCardDurSec || 0,
+                w: 0,
+                h: 0
+              });
             }
           }
           for (const netUrl of videoCapture.urls) {
@@ -3394,14 +3845,12 @@ class MusePainEngine {
         if (
           newVideoAtts.length === 0 &&
           (videoCardCount > 0 || st.isLightboxOpen) &&
-          (!isMultiClipRequest || !hasStop || maxCardDurSec >= requestedSec - 2)
+          (!isMultiClipRequest || !isBusyGenerating || maxCardDurSec >= requestedSec - 2)
         ) {
-          if (!st.isLightboxOpen && Date.now() - lastCardOpenClickAt > 2400 && cardOpenClicks < 4) {
+          if (!st.isLightboxOpen && Date.now() - lastCardOpenClickAt > 2400 && cardOpenClicks < 5) {
             lastCardOpenClickAt = Date.now();
             cardOpenClicks += 1;
-            const opened = await this._tryOpenLazyVideoCard(page, videoCapture, {
-              allowMouseFallback: cardOpenClicks >= 2
-            });
+            const opened = await this._tryOpenLazyVideoCard(page, videoCapture);
             if (opened) {
               await sleep(1100, signal);
               atts = await this._collectPageAttachments(page);
@@ -3414,14 +3863,15 @@ class MusePainEngine {
           const waitingForLightboxMount = st.isLightboxOpen && st.isLightboxLoading && lightboxLoadWaitMs < 12000;
           if (
             newVideoAtts.length === 0 &&
-            !hasStop &&
+            !isBusyGenerating &&
             !waitingForLightboxMount &&
-            (st.hasDownloadBtn || cardOpenClicks >= 2 || lightboxLoadWaitMs >= 4000)
+            (st.hasDownloadBtn || cardOpenClicks >= 3 || lightboxLoadWaitMs >= 6000)
           ) {
             foundAtt = {
               tid: "lazy-video-card",
               hasVideo: true,
               resolvedSrc:
+                videoCapture.wsDeliverableUrls[videoCapture.wsDeliverableUrls.length - 1] ||
                 videoCapture.urls[videoCapture.urls.length - 1] ||
                 st.capturedDlHref ||
                 "pending:native-download",
@@ -3451,7 +3901,7 @@ class MusePainEngine {
               foundAtt = att;
               break;
             }
-            if (stableN >= 1 || !hasStop) {
+            if (stableN >= 1 || !isBusyGenerating) {
               foundAtt = att;
               break;
             }
@@ -3459,11 +3909,11 @@ class MusePainEngine {
             const bestResAtt =
               [...newVideoAtts].sort((a, b) => (b.w || 0) * (b.h || 0) - (a.w || 0) * (a.h || 0))[0] || att;
             const maxSide = Math.max(bestResAtt.w || 0, bestResAtt.h || 0);
-            if (maxSide >= requestedRes.longSide - 64 && (!hasStop || stableN >= 6)) {
+            if (maxSide >= requestedRes.longSide - 64 && (!isBusyGenerating || stableN >= 6)) {
               foundAtt = bestResAtt;
               break;
             }
-            if (!hasStop) {
+            if (!isBusyGenerating) {
               noStopWithVideoTicks += 1;
               if (noStopWithVideoTicks >= 2) {
                 foundAtt = bestResAtt;
@@ -3480,11 +3930,11 @@ class MusePainEngine {
           } else {
             // For >10s requests (e.g. 20s):
             const stitchedHit = [...newVideoAtts].reverse().find((x) => (x.dur || 0) >= requestedSec - 2);
-            if (stitchedHit && (!hasStop || stableN >= 10)) {
+            if (stitchedHit && (!isBusyGenerating || stableN >= 10)) {
               foundAtt = stitchedHit;
               break;
             }
-            if (!hasStop) {
+            if (!isBusyGenerating) {
               noStopWithVideoTicks += 1;
               if (noStopWithVideoTicks >= 3) {
                 if (stitchedHit) {
@@ -3509,12 +3959,13 @@ class MusePainEngine {
         // 1) Immediate Quota / Refusal detection on agent reply AFTER user bubble (only when no video card or attachment exists!)
         if (newVideoAtts.length === 0 && videoCardCount === 0 && replyCnt > 0 && (curTxt || fullReplyTxt)) {
           const hardQuotaHit = isHardSystemQuotaText(curTxt) || isHardSystemQuotaText(fullReplyTxt);
-          const agentQuotaHit = !hasStop && (isQuotaExhaustedText(curTxt) || isQuotaExhaustedText(fullReplyTxt));
-          const isAlsoWorking = /(?:generating|creating|rendering|here['’]?s\s+your|here\s+is\s+your|video\s+duration|đang\s+tạo)/i.test(
-            curTxt || fullReplyTxt
-          );
+          const agentQuotaHit = !isBusyGenerating && (isQuotaExhaustedText(curTxt) || isQuotaExhaustedText(fullReplyTxt));
+          const isAlsoWorking =
+            hasActiveVmTask ||
+            WORKING_PHRASE_RE.test(curTxt || fullReplyTxt) ||
+            /(?:here['’]?s\s+your|here\s+is\s+your|video\s+duration|đang\s+tạo)/i.test(curTxt || fullReplyTxt);
           const refusalHit =
-            !hasStop &&
+            !isBusyGenerating &&
             !hardQuotaHit &&
             !agentQuotaHit &&
             !isAlsoWorking &&
@@ -3542,7 +3993,7 @@ class MusePainEngine {
         }
 
         // Stream live log message to UI
-        if (isMultiClipRequest && (newVideoAtts.length > 0 || videoCardCount > 0) && hasStop) {
+        if (isMultiClipRequest && (newVideoAtts.length > 0 || videoCardCount > 0) && isBusyGenerating) {
           const clipCnt = Math.max(newVideoAtts.length, videoCardCount);
           const targetClips = Math.min(6, Math.ceil(requestedSec / 10));
           onProgress(
@@ -3579,7 +4030,7 @@ class MusePainEngine {
           !st.hasDownloadBtn &&
           matchingAtts.length <= matchingBeforeCount &&
           atts.length > attsBeforeCount &&
-          !hasStop
+          !isBusyGenerating
         ) {
           if (wrongModalitySince === null) wrongModalitySince = Date.now();
           else if (Date.now() - wrongModalitySince > 10000) {
@@ -3591,8 +4042,8 @@ class MusePainEngine {
           wrongModalitySince = null;
         }
 
-        // 4) If agent has replied and Stop button disappeared (!hasStop), but still no <video src> collected
-        if (replyCnt > 0 && !hasStop && newVideoAtts.length === 0) {
+        // 4) If agent has replied and Stop button + VM task disappeared (!isBusyGenerating), but still no <video src> collected
+        if (replyCnt > 0 && !isBusyGenerating && newVideoAtts.length === 0) {
           if (postStopSince === null) postStopSince = Date.now();
           const combinedTxt = `${curTxt}\n${fullReplyTxt}`;
           const hasVideoDeliverableSignal =
@@ -3603,9 +4054,7 @@ class MusePainEngine {
               combinedTxt
             );
           const isStillWorkingSignal =
-            /(?:creating|generating|rendering|working|making|producing|preparing|stitching|concatenating)\s+.*video|video\s+.*(?:now|moment|shortly)|artifact|sẽ\s+làm\s+ngay|đang\s+làm|đang\s+tạo|đang\s+xử\s+lý|xong\s+rồi|正在/i.test(
-              combinedTxt
-            );
+            WORKING_PHRASE_RE.test(combinedTxt) || /artifact|xong\s+rồi|正在/i.test(combinedTxt);
 
           if (!hasVideoDeliverableSignal && !isStillWorkingSignal) {
             if (curTxt === lastTxt) txtStable += 1;
@@ -3613,8 +4062,8 @@ class MusePainEngine {
               lastTxt = curTxt;
               txtStable = 0;
             }
-            // Wait ~5.5s after Stop button disappears before classifying conversational text
-            if (txtStable >= 8 || Date.now() - postStopSince > 6500) {
+            // Wait ~12s after Stop/VM task disappears before classifying conversational text (never interrupt delayed background render!)
+            if (txtStable >= 15 && Date.now() - postStopSince > 12000) {
               const cleanMsg = stripBidiControls(curTxt.replace(/^Muse:\s*/i, "")).slice(0, 160);
               const realQuota = isQuotaExhaustedText(cleanMsg);
               if (realQuota) {
@@ -3648,7 +4097,7 @@ class MusePainEngine {
             if (!st.isLightboxOpen && Date.now() - lastCardOpenClickAt > 2400 && cardOpenClicks < 6) {
               lastCardOpenClickAt = Date.now();
               cardOpenClicks += 1;
-              await this._tryOpenLazyVideoCard(page, videoCapture, { allowMouseFallback: cardOpenClicks >= 2 });
+              await this._tryOpenLazyVideoCard(page, videoCapture);
             }
             const waitingForLightboxMount = st.isLightboxOpen && st.isLightboxLoading && lightboxLoadWaitMs < 12000;
             if (
@@ -3660,6 +4109,7 @@ class MusePainEngine {
                 tid: "lazy-video-card",
                 hasVideo: true,
                 resolvedSrc:
+                  videoCapture.wsDeliverableUrls[videoCapture.wsDeliverableUrls.length - 1] ||
                   videoCapture.urls[videoCapture.urls.length - 1] ||
                   st.capturedDlHref ||
                   "pending:native-download",
@@ -3675,7 +4125,7 @@ class MusePainEngine {
               throw err;
             }
           } else {
-            // isStillWorkingSignal === true (e.g., "Generating your ... video now." while background VM task renders)
+            // isStillWorkingSignal === true (e.g., "Generating your ... shot/video now." while background VM task renders)
             txtStable = 0;
             const waitElapsed = Date.now() - postStopSince;
             if (waitElapsed > 180000) {
@@ -3701,8 +4151,10 @@ class MusePainEngine {
             foundAtt = { ...a, resolvedSrc: checkSrc };
           }
         }
-        if (!foundAtt && videoCapture.urls.length > 0) {
-          const lastNet = videoCapture.urls[videoCapture.urls.length - 1];
+        if (!foundAtt && (videoCapture.wsDeliverableUrls.length > 0 || videoCapture.urls.length > 0)) {
+          const lastNet =
+            videoCapture.wsDeliverableUrls[videoCapture.wsDeliverableUrls.length - 1] ||
+            videoCapture.urls[videoCapture.urls.length - 1];
           if (!this._isMuseAvatarOrUiUrl(lastNet)) {
             foundAtt = {
               tid: "network-video",
@@ -5068,6 +5520,7 @@ class MusePainEngine {
       const taskState = {
         taskKey: key,
         itemId: req.body?.itemId ? String(req.body.itemId) : null,
+        runId: req.body?.runId ? String(req.body.runId) : null,
         prompt: String(rawPrompt || prompt || ""),
         sceneIndex: sceneIndex !== undefined ? Number(sceneIndex) : undefined,
         status: "running",
