@@ -329,6 +329,108 @@ function httpsRequestJson(urlStr, { method = "GET", headers = {}, body = null, t
   });
 }
 
+function isGenericMusePlaceholderName(name) {
+  const s = String(name || "").trim();
+  if (!s) return true;
+  return /^(?:muse(?:[-\s]*pain)?|tài\s*khoản(?:\s*mới)?|chưa\s*đăng\s*nhập|account)\s*#?\d*$/i.test(s);
+}
+
+async function resolveMuseAccountProfileHttp(cookies = {}) {
+  try {
+    if (!cookies || !cookies.hatch_sess) return null;
+    const UA =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
+    const cur = { ...cookies };
+    const buildCookieStr = (obj, excludeSess = false) =>
+      Object.entries(obj)
+        .filter(
+          ([k, v]) => !!v && (!excludeSess || (k !== "hatch_sess" && k !== "hatch_gw" && k !== "hatch_vml"))
+        )
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ");
+
+    const absorbSetCookies = (res, target) => {
+      const scList = typeof res.headers?.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+      for (const sc of scList) {
+        const nv = String(sc || "").split(";")[0];
+        const eq = nv.indexOf("=");
+        if (eq > 0) {
+          const k = nv.slice(0, eq).trim();
+          const v = nv.slice(eq + 1).trim();
+          if (k && v) target[k] = v;
+        }
+      }
+    };
+
+    const baseHeaders = {
+      "User-Agent": UA,
+      Origin: "https://muse.ai",
+      Referer: "https://muse.ai/",
+      "Sec-Fetch-Site": "same-origin",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Dest": "empty"
+    };
+
+    // 1) Register active hatch_sess onto device token so saved_accounts[0] reflects the exact active account
+    const rSave = await fetch("https://muse.ai/api/auth/save-account", {
+      method: "POST",
+      headers: { ...baseHeaders, Cookie: buildCookieStr(cur, false) },
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!rSave.ok) return null;
+    absorbSetCookies(rSave, cur);
+
+    // 2) Query saved_accounts in an isolated jar (excluding hatch_sess so the live session is never touched)
+    const tempJar = { ...cur };
+    const rRestart = await fetch("https://muse.ai/api/auth/native/restart", {
+      method: "POST",
+      headers: {
+        ...baseHeaders,
+        "Content-Type": "application/json",
+        Cookie: buildCookieStr(tempJar, true)
+      },
+      body: "{}",
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!rRestart.ok) return null;
+    absorbSetCookies(rRestart, tempJar);
+    const restartJson = await rRestart.json().catch(() => null);
+
+    let savedList = Array.isArray(restartJson?.saved_accounts) ? restartJson.saved_accounts : null;
+    if (!savedList && restartJson?.csrf_token) {
+      const rSaved = await fetch("https://muse.ai/api/auth/native/saved-accounts", {
+        method: "POST",
+        headers: {
+          ...baseHeaders,
+          "Content-Type": "application/json",
+          "X-Hatch-CSRF-Token": restartJson.csrf_token,
+          Cookie: buildCookieStr(tempJar, true)
+        },
+        body: "{}",
+        signal: AbortSignal.timeout(10000)
+      });
+      if (rSaved.ok) {
+        const savedJson = await rSaved.json().catch(() => null);
+        savedList = savedJson?.saved_accounts || [];
+      }
+    }
+
+    const hit = Array.isArray(savedList) && savedList.length > 0 ? savedList[0] : null;
+    if (!hit) return null;
+    const displayName = String(hit.display_name || hit.name || "").trim();
+    const contact = String(hit.contact || hit.masked_contact || hit.display_label || "").trim();
+    const savedAccountId = String(hit.saved_account_id || hit.account_cuid || "").trim();
+    if (!displayName && !contact) return null;
+    return {
+      displayName,
+      contact,
+      savedAccountId
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function renewSessionHttp(cookies = {}, expires = {}, wakeVm = true) {
   const curCookies = { ...(cookies || {}) };
   const curExp = { ...(expires || {}) };
@@ -1033,13 +1135,69 @@ class MusePainEngine {
     this.customSaveDirs = this._loadSaveDirs();
     this.accounts = this._loadOrSeedAccounts();
 
-    // Non-blocking startup token health verification so server-expired 401 tokens immediately show "Hết Token"
+    // Non-blocking startup account profile name resolution + token health verification
     setTimeout(() => {
       this._verifyAllAccountsSessionBg().catch(() => {});
-    }, 1800);
+    }, 600);
+  }
+
+  async _syncAccountProfileIdentity(account, { force = false } = {}) {
+    if (!account || !account.cookies?.hatch_sess) return false;
+    const needsName = force || !account.accountName || isGenericMusePlaceholderName(account.name);
+    if (!needsName) return false;
+
+    const prof = await resolveMuseAccountProfileHttp(account.cookies);
+    if (!prof) return false;
+
+    const prevSavedId = account.savedAccountId || "";
+    const switchedIdentity = !!(prevSavedId && prof.savedAccountId && prevSavedId !== prof.savedAccountId);
+    const resolvedName = prof.displayName || (prof.contact && !prof.contact.includes("*") ? prof.contact : "");
+
+    let changed = false;
+    if (resolvedName && account.accountName !== resolvedName) {
+      account.accountName = resolvedName;
+      changed = true;
+    }
+    if (prof.contact && account.contact !== prof.contact) {
+      account.contact = prof.contact;
+      changed = true;
+    }
+    if (prof.savedAccountId && account.savedAccountId !== prof.savedAccountId) {
+      account.savedAccountId = prof.savedAccountId;
+      changed = true;
+    }
+    // Only set acc.email if contact is unmasked (so AccountManager's `acc.email || acc.name` shows the real full name instead of `k***@h***.skin`)
+    if (prof.contact && prof.contact.includes("@") && !prof.contact.includes("*") && account.email !== prof.contact) {
+      account.email = prof.contact;
+      changed = true;
+    }
+    if (
+      resolvedName &&
+      (!account.customNamed || isGenericMusePlaceholderName(account.name) || switchedIdentity) &&
+      account.name !== resolvedName
+    ) {
+      account.name = resolvedName;
+      account.customNamed = false;
+      changed = true;
+    }
+    if (changed) {
+      account.updatedAt = new Date().toISOString();
+      this._saveAccounts();
+    }
+    return changed;
   }
 
   async _verifyAllAccountsSessionBg() {
+    // 1) Resolve all real Muse account names concurrently right on startup so UI immediately shows real names instead of placeholders
+    await Promise.allSettled(
+      this.accounts.map((acc) => {
+        if (ESSENTIAL_COOKIES.every((k) => !!acc.cookies?.[k])) {
+          return this._syncAccountProfileIdentity(acc);
+        }
+        return Promise.resolve();
+      })
+    );
+    // 2) Verify session & token health sequentially
     for (const acc of this.accounts) {
       if (acc.lastLoginStatus === "logged_in" && ESSENTIAL_COOKIES.every((k) => !!acc.cookies?.[k])) {
         await this._renewAccountSessionSafe(acc).catch(() => {});
@@ -1126,6 +1284,9 @@ class MusePainEngine {
       }
       this.accountLastRenewTs.set(key, Date.now());
       this._saveAccounts();
+      if (!account.accountName || isGenericMusePlaceholderName(account.name)) {
+        await this._syncAccountProfileIdentity(account).catch(() => {});
+      }
     } catch (err) {
       if (err && err.isAuthError) {
         account.quotaStatus = "token_expired";
@@ -1258,7 +1419,9 @@ class MusePainEngine {
       seeded.push({
         id,
         provider: "muse",
-        name: "Muse-Pain 1",
+        name: "Tài khoản 1",
+        accountName: "",
+        contact: "",
         email: "",
         profileDir,
         active: true,
@@ -1310,11 +1473,24 @@ class MusePainEngine {
         }
       }
 
+      const rawName = String(a.name || "").trim();
+      const resolvedAccName = String(a.accountName || "").trim();
+      const effectiveName =
+        resolvedAccName && (!a.customNamed || isGenericMusePlaceholderName(rawName))
+          ? resolvedAccName
+          : !rawName || (/^Muse-Pain\s+\d+$/i.test(rawName) && a.lastLoginStatus !== "logged_in")
+            ? `Tài khoản ${idx + 1}`
+            : rawName;
+
       return {
         id,
         provider: "muse",
-        name: a.name || `Muse-Pain ${idx + 1}`,
-        email: a.email || "",
+        name: effectiveName,
+        accountName: resolvedAccName,
+        contact: a.contact || "",
+        savedAccountId: a.savedAccountId || "",
+        customNamed: !!a.customNamed,
+        email: a.email && !String(a.email).includes("*") ? a.email : "",
         vmId: a.vmId || null,
         profileDir,
         active: !!a.active,
@@ -1457,10 +1633,15 @@ class MusePainEngine {
     const profileDir = path.join(this.profilesRoot, id);
     fs.mkdirSync(profileDir, { recursive: true });
     const nowIso = new Date().toISOString();
+    const trimmedCustom = (customName || "").trim();
     const acc = {
       id,
       provider: "muse",
-      name: (customName || "").trim() || `Muse-Pain ${nextIdx}`,
+      name: trimmedCustom || `Tài khoản ${nextIdx}`,
+      accountName: "",
+      contact: "",
+      savedAccountId: "",
+      customNamed: !!(trimmedCustom && !isGenericMusePlaceholderName(trimmedCustom)),
       email: "",
       profileDir,
       active: this.accounts.length === 0,
@@ -1491,8 +1672,12 @@ class MusePainEngine {
 
   renameAccount(id, newName) {
     const target = this.getAccount(id);
-    if (!target) throw new Error("Không tìm thấy tài khoản Muse-Pain");
-    target.name = String(newName || "").trim() || target.name;
+    if (!target) throw new Error("Không tìm thấy tài khoản");
+    const clean = String(newName || "").trim();
+    if (clean) {
+      target.name = clean;
+      target.customNamed = !isGenericMusePlaceholderName(clean) && clean !== target.accountName;
+    }
     target.updatedAt = new Date().toISOString();
     this._saveAccounts();
     const { cookies, cookies_exp, ...pub } = target;
@@ -1501,11 +1686,11 @@ class MusePainEngine {
 
   async deleteAccount(id) {
     const target = this.getAccount(id);
-    if (!target) throw new Error("Không tìm thấy tài khoản Muse-Pain");
+    if (!target) throw new Error("Không tìm thấy tài khoản");
     await this.closeLoginBrowser(id).catch(() => {});
     this.accounts = this.accounts.filter((a) => a.id !== id);
     if (this.accounts.length === 0) {
-      this.createAccount("Muse-Pain 1");
+      this.createAccount("Tài khoản 1");
     } else if (!this.accounts.some((a) => a.active)) {
       this.accounts[0].active = true;
     }
@@ -1678,6 +1863,7 @@ class MusePainEngine {
           }
           acc.updatedAt = new Date().toISOString();
           this._saveAccounts();
+          await this._syncAccountProfileIdentity(acc, { force: true }).catch(() => {});
           return "logged_in";
         }
         return "checking";
@@ -1730,6 +1916,7 @@ class MusePainEngine {
           }
           acc.updatedAt = new Date().toISOString();
           this._saveAccounts();
+          await this._syncAccountProfileIdentity(acc, { force: true }).catch(() => {});
         }
       }
     } catch {}
@@ -4727,7 +4914,7 @@ class MusePainEngine {
         actualDuration,
         actualResolution,
         accountId: account.id,
-        accountLabel: account.email || account.name
+        accountLabel: account.accountName || account.email || account.name
       };
     } finally {
       if (!pageClosedEarly) {
@@ -4982,7 +5169,7 @@ class MusePainEngine {
                 message,
                 provider: "muse",
                 accountId: account.id,
-                accountLabel: account.email || account.name,
+                accountLabel: account.accountName || account.email || account.name,
                 sceneIndex
               });
             }
@@ -5084,7 +5271,7 @@ class MusePainEngine {
             message: `[${account.name} ${reasonTag}] Tự động chuyển sang tài khoản ${nextAcc.name} (lần thử ${attempt + 2})...`,
             provider: "muse",
             accountId: nextAcc.id,
-            accountLabel: nextAcc.email || nextAcc.name,
+            accountLabel: nextAcc.accountName || nextAcc.email || nextAcc.name,
             sceneIndex
           });
           await sleep(1000, signal);
