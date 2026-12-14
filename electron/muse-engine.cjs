@@ -99,7 +99,8 @@ const AGENT_QUOTA_REPLY_RE = new RegExp(
   "i"
 );
 
-const REFUSAL_RE = /chưa\s+làm\s+được|chưa\s+thể\s+làm|chưa\s+tạo\s+được|không\s+thể\s+tạo|unable\s+to\s+generate|cannot\s+generate|做不了|无法生成|没有尝试生成|暂无法/i;
+const REFUSAL_RE =
+  /chưa\s+làm\s+được|chưa\s+thể\s+làm|chưa\s+tạo\s+được|không\s+thể\s+tạo|unable\s+to\s+generate|cannot\s+generate|couldn'?t\s+(?:create|generate)|can'?t\s+(?:create|generate)|(?:isn'?t|not)\s+available\s+in\s+your\s+(?:country|region)|做不了|无法生成|没有尝试生成|暂无法/i;
 
 function isHardSystemQuotaText(txt) {
   if (!txt) return false;
@@ -633,10 +634,22 @@ function collectMuseAttachmentsInDom() {
 
   function isVideoCardContainer(el) {
     if (!el || !el.closest) return false;
+    if (
+      el.closest('[data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"]') ||
+      el.hasAttribute?.("data-hatch-avatar-layer") ||
+      el.hasAttribute?.("data-hatch-avatar-slot")
+    ) {
+      return false;
+    }
+    if (el.closest('[data-hatch-video-wrapper="true"], [data-hatch-media-lightbox="true"], [data-hatch-thread-media]')) {
+      return true;
+    }
     const scope =
-      el.closest('div[class*="hatch-chat-groupable-bubble"], [data-testid*="attachment"], [data-testid*="artifact"]') ||
-      el.parentElement;
+      el.closest(
+        '[data-hatch-video-wrapper="true"], [data-hatch-thread-media], div[class*="hatch-chat-groupable-bubble"], [data-testid*="attachment"], [data-testid*="artifact"]'
+      ) || el.parentElement;
     if (!scope) return false;
+    if (scope.matches && scope.matches('[data-hatch-video-wrapper="true"], [data-hatch-thread-media]')) return true;
     const txt = (scope.innerText || "").trim();
     if (/(?:video\s+duration|thời\s+lượng\s+video|影片長度|视频时长|مدة الفيديو)\s*[:：]?\s*\d{1,2}:\d{2}/i.test(txt)) {
       return true;
@@ -662,19 +675,33 @@ function collectMuseAttachmentsInDom() {
     const poster = v.poster || (v.getAttribute && v.getAttribute("poster")) || "";
     if (isMuseAvatarOrUiUrl(s) || isMuseAvatarOrUiUrl(poster)) return true;
 
-    // Muse's animated avatars/mascots (idle, working, making_something) always carry aria-hidden="true" or tabIndex=-1!
-    if (v.getAttribute("aria-hidden") === "true" || (v.closest && v.closest('[aria-hidden="true"]'))) {
+    // Muse's animated avatars/mascots explicitly carry data-hatch-avatar-* / aria-hidden="true"
+    if (
+      v.hasAttribute?.("data-hatch-avatar-layer") ||
+      v.hasAttribute?.("data-hatch-avatar-slot") ||
+      v.getAttribute("aria-hidden") === "true" ||
+      (v.closest && v.closest('[data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"]'))
+    ) {
       return true;
     }
 
-    const inLightbox = !!(v.closest && v.closest('[role="dialog"], dialog, [data-hatch-video-fullscreen]'));
-    if (!inLightbox) {
+    const inLightbox = !!(
+      v.closest && v.closest('[data-hatch-media-lightbox="true"], [role="dialog"], dialog, [data-hatch-video-fullscreen]')
+    );
+    const inDeliverableWrapper = !!(
+      v.closest &&
+      v.closest('[data-hatch-video-wrapper="true"], [data-hatch-thread-media], [data-testid^="hatch-chat-attachment-presentation-"]')
+    );
+    if (!inLightbox && !inDeliverableWrapper) {
       if ((v.tabIndex === -1 || v.getAttribute("tabindex") === "-1") && !v.controls) return true;
       if (v.disablePictureInPicture && v.muted && !v.controls) return true;
     }
 
     let cur = v;
     for (let depth = 0; cur && depth < 7; depth++) {
+      if (cur.matches && cur.matches('[data-hatch-video-wrapper="true"], [data-hatch-media-lightbox="true"]')) {
+        break;
+      }
       const marker = [
         cur.className && typeof cur.className === "string" ? cur.className : "",
         cur.getAttribute ? cur.getAttribute("data-testid") || "" : "",
@@ -687,23 +714,22 @@ function collectMuseAttachmentsInDom() {
 
     if (!inLightbox) {
       if (!isAfterLastUser(v)) return true;
-      // Outside Lightbox, any <video> without native controls that is NOT inside an attachment presentation or "Video duration:" card
-      // is a decorative/mascot animation (e.g. Muse's idle / working / making_something / resume avatar video)!
-      const inAttachmentCard =
-        !!v.closest('[data-testid^="hatch-chat-attachment-presentation-"]') || isVideoCardContainer(v);
+      // Outside Lightbox, a real inline Muse video (<div data-hatch-video-wrapper="true">) uses showControls={false} (muted loop playsinline)!
+      // Only treat <video> without controls as mascot/decorative when it is NOT inside data-hatch-video-wrapper / attachment / video card!
+      const inAttachmentCard = inDeliverableWrapper || isVideoCardContainer(v);
       if (!inAttachmentCard && !v.controls && !v.hasAttribute("controls")) {
         return true;
       }
-      // Outside Lightbox, real generated videos must be inside a chat bubble or attachment card — NEVER a left-gutter avatar icon!
+      // Outside Lightbox, real generated videos must be inside a deliverable wrapper, chat bubble, or attachment card
       if (
         !v.closest(
-          'div[class*="hatch-chat-groupable-bubble"], [data-testid^="hatch-chat-attachment-presentation-"], [data-testid*="attachment"], [data-testid*="artifact"]'
+          '[data-hatch-video-wrapper="true"], [data-hatch-thread-media], div[class*="hatch-chat-groupable-bubble"], [data-testid^="hatch-chat-attachment-presentation-"], [data-testid*="attachment"], [data-testid*="artifact"]'
         )
       ) {
         return true;
       }
       const r = v.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0 && Math.max(r.width, r.height) <= 185) return true;
+      if (!inDeliverableWrapper && r.width > 0 && r.height > 0 && Math.max(r.width, r.height) <= 185) return true;
     }
     return false;
   }
@@ -856,7 +882,12 @@ function collectMuseAttachmentsInDom() {
     const isExplicitVideoLink = tidStr === "video-link" || isFiberRec;
     let dataUrl = "";
     if (el.getAttribute) {
-      const cand = el.getAttribute("data-video-src") || el.getAttribute("data-src") || el.getAttribute("data-url") || "";
+      const cand =
+        el.getAttribute("data-hatch-video-src") ||
+        el.getAttribute("data-video-src") ||
+        el.getAttribute("data-src") ||
+        el.getAttribute("data-url") ||
+        "";
       if (isVideoUrlLike(cand)) dataUrl = cand;
     }
     const vSrc =
@@ -885,10 +916,10 @@ function collectMuseAttachmentsInDom() {
     });
   }
 
-  // 1) Explicit attachment / fullscreen video containers
+  // 1) Explicit deliverable video wrappers, attachment / fullscreen / lightbox containers
   document
     .querySelectorAll(
-      '[data-testid^="hatch-chat-attachment-presentation-"], [data-hatch-video-fullscreen], [data-testid*="attachment"], [data-testid*="artifact"]'
+      '[data-hatch-video-wrapper="true"], [data-hatch-thread-media], [data-hatch-media-lightbox="true"], [data-testid^="hatch-chat-attachment-presentation-"], [data-hatch-video-fullscreen], [data-testid*="attachment"], [data-testid*="artifact"]'
     )
     .forEach((a) => {
       if (isExcludedChrome(a) || !isAfterLastUser(a)) return;
@@ -1756,7 +1787,12 @@ class MusePainEngine {
           if (skel) return "side-chats-loading";
           const mainEl = document.querySelector("main") || document.body;
           const b = mainEl ? mainEl.innerText || "" : "";
-          if (b.indexOf("Connecting...") !== -1) return "connecting";
+          if (
+            b.indexOf("Connecting...") !== -1 ||
+            /(?:assistant\s+is\s+)?warming\s+up|is\s+connecting|connection\s+error|\bdisconnected\b/i.test(b)
+          ) {
+            return "connecting";
+          }
           return "ready";
         })
         .catch(() => "loading");
@@ -2271,7 +2307,9 @@ class MusePainEngine {
         try {
           window.__painAllowBlobCapture = false;
           window.__painCapturedVideoBlobs = [];
+          window.__painCapturedDownloadBlobs = [];
           window.__painCapturedDownloads = [];
+          window.__painBlobMap = new Map();
 
           const isAvatarUrl = (s) => {
             if (!s) return false;
@@ -2288,15 +2326,7 @@ class MusePainEngine {
           URL.createObjectURL = function (obj) {
             const url = origCreateObjectURL(obj);
             try {
-              // IMPORTANT: Only capture Blobs AFTER a deliverable card is being opened/downloaded (__painAllowBlobCapture === true),
-              // so HatchBlobCache's IndexedDB avatar animations (working.mp4 / making_something.mp4) are NEVER captured!
-              if (
-                window.__painAllowBlobCapture &&
-                obj &&
-                typeof obj.size === "number" &&
-                obj.size > 8192 &&
-                typeof obj.slice === "function"
-              ) {
+              if (obj && typeof obj.size === "number" && obj.size > 8192 && typeof obj.slice === "function") {
                 const mime = String(obj.type || "").toLowerCase();
                 if (
                   mime.startsWith("video/") ||
@@ -2304,15 +2334,29 @@ class MusePainEngine {
                   mime === "binary/octet-stream" ||
                   mime === ""
                 ) {
-                  window.__painCapturedVideoBlobs.push({
+                  const rec = {
                     url,
                     blob: obj,
                     size: obj.size,
                     type: mime || "video/mp4",
                     ts: Date.now()
-                  });
-                  if (window.__painCapturedVideoBlobs.length > 8) {
-                    window.__painCapturedVideoBlobs.shift();
+                  };
+                  // Index every video/octet Blob by its blob: URL so synchronous URL.revokeObjectURL(u) after <a download>.click()
+                  // NEVER loses the underlying Blob payload!
+                  if (window.__painBlobMap) {
+                    window.__painBlobMap.set(url, rec);
+                    if (window.__painBlobMap.size > 32) {
+                      const oldestKey = window.__painBlobMap.keys().next().value;
+                      if (oldestKey) window.__painBlobMap.delete(oldestKey);
+                    }
+                  }
+                  // IMPORTANT: Only push into __painCapturedVideoBlobs AFTER __painAllowBlobCapture === true,
+                  // so HatchBlobCache's IndexedDB avatar animations are NEVER mistakenly treated as unsolicited blobs!
+                  if (window.__painAllowBlobCapture) {
+                    window.__painCapturedVideoBlobs.push(rec);
+                    if (window.__painCapturedVideoBlobs.length > 8) {
+                      window.__painCapturedVideoBlobs.shift();
+                    }
                   }
                 }
               }
@@ -2328,8 +2372,22 @@ class MusePainEngine {
               if (
                 href &&
                 !isAvatarUrl(href) &&
+                !isAvatarUrl(dl || "") &&
                 (dl !== null || /\.(mp4|webm|mov|m4v)|video-proxy|fileserver-read|^blob:/i.test(href))
               ) {
+                if (/^blob:/i.test(href) && window.__painBlobMap && window.__painBlobMap.has(href)) {
+                  const blobRec = window.__painBlobMap.get(href);
+                  if (blobRec && blobRec.blob && blobRec.blob.size > 8192) {
+                    window.__painCapturedDownloadBlobs.push({
+                      ...blobRec,
+                      download: dl || "",
+                      ts: Date.now()
+                    });
+                    if (window.__painCapturedDownloadBlobs.length > 8) {
+                      window.__painCapturedDownloadBlobs.shift();
+                    }
+                  }
+                }
                 window.__painCapturedDownloads.push({
                   href,
                   download: dl || "",
@@ -2413,21 +2471,37 @@ class MusePainEngine {
       const meta = await page
         .evaluate(
           (pref, key) => {
-            const arr = Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs : [];
-            if (!arr.length) return { ok: false, err: "no-captured-blobs" };
+            const dlArr = Array.isArray(window.__painCapturedDownloadBlobs) ? window.__painCapturedDownloadBlobs : [];
+            const vidArr = Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs : [];
+            const mapHit = pref && window.__painBlobMap ? window.__painBlobMap.get(pref) : null;
             let hit = null;
             if (pref) {
-              hit = arr.find((x) => x && x.url === pref && x.blob && x.blob.size > 8192) || null;
+              if (mapHit?.blob && mapHit.blob.size > 8192) {
+                hit = mapHit;
+              } else {
+                hit =
+                  dlArr.find((x) => x && x.url === pref && x.blob && x.blob.size > 8192) ||
+                  vidArr.find((x) => x && x.url === pref && x.blob && x.blob.size > 8192) ||
+                  null;
+              }
               if (!hit) return { ok: false, err: "preferred-blob-not-found" };
             } else {
-              for (let i = arr.length - 1; i >= 0; i--) {
-                if (arr[i]?.blob && arr[i].blob.size > 8192) {
-                  hit = arr[i];
+              for (let i = dlArr.length - 1; i >= 0; i--) {
+                if (dlArr[i]?.blob && dlArr[i].blob.size > 8192) {
+                  hit = dlArr[i];
                   break;
                 }
               }
+              if (!hit) {
+                for (let i = vidArr.length - 1; i >= 0; i--) {
+                  if (vidArr[i]?.blob && vidArr[i].blob.size > 8192) {
+                    hit = vidArr[i];
+                    break;
+                  }
+                }
+              }
             }
-            if (!hit || !hit.blob) return { ok: false, err: "captured-blob-empty" };
+            if (!hit || !hit.blob) return { ok: false, err: dlArr.length || vidArr.length ? "captured-blob-empty" : "no-captured-blobs" };
             window[key] = hit.blob;
             return { ok: true, size: hit.blob.size, mime: hit.type || hit.blob.type || "video/mp4", url: hit.url };
           },
@@ -2498,9 +2572,9 @@ class MusePainEngine {
 
     const target = await page
       .evaluate(() => {
-        // Guard #1: If Lightbox ([role="dialog"] / [data-hatch-video-fullscreen]) is ALREADY open, NEVER click again (avoids clicking backdrop & closing it!)
+        // Guard #1: If Lightbox ([data-hatch-media-lightbox="true"] / [role="dialog"] / [data-hatch-video-fullscreen]) is ALREADY open, NEVER click again (avoids clicking backdrop & closing it!)
         const openDlgs = Array.from(
-          document.querySelectorAll('[role="dialog"], dialog[open], [data-hatch-video-fullscreen]')
+          document.querySelectorAll('[data-hatch-media-lightbox="true"], [role="dialog"], dialog[open], [data-hatch-video-fullscreen]')
         );
         for (const dlg of openDlgs) {
           const dr = dlg.getBoundingClientRect();
@@ -2527,7 +2601,7 @@ class MusePainEngine {
           if (!el || !el.closest) return false;
           if (
             el.closest(
-              'form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"], [class*="chat-user-bubble"], [role="dialog"], dialog, [data-hatch-video-fullscreen]'
+              'form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"], [data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"], [class*="chat-user-bubble"], [data-hatch-media-lightbox="true"], [role="dialog"], dialog, [data-hatch-video-fullscreen]'
             )
           ) {
             return false;
@@ -2537,6 +2611,7 @@ class MusePainEngine {
         };
 
         const isToolbarControl = (el) => {
+          if (el.getAttribute("data-hatch-video-wrapper") === "true") return false;
           const al = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
           const txt = (el.innerText || "").trim();
           const tid = (el.getAttribute("data-testid") || "").toLowerCase();
@@ -2550,11 +2625,21 @@ class MusePainEngine {
           return false;
         };
 
-        // Priority 1: Explicit "Open video" / "Play video" / "View video full screen" / "Video duration:" or .mp4 File/Artifact buttons
-        const btnCandidates = Array.from(document.querySelectorAll("button, [role=button], a")).filter(
-          (el) => isAfterLastUser(el) && !isToolbarControl(el)
-        );
+        // Priority 0: Muse's native <div data-hatch-video-wrapper="true" role="button" aria-label="Open video">
         let chosen = null;
+        const videoWrappers = Array.from(document.querySelectorAll('[data-hatch-video-wrapper="true"]')).filter((el) =>
+          isAfterLastUser(el)
+        );
+        if (videoWrappers.length > 0) {
+          chosen = videoWrappers[videoWrappers.length - 1];
+        }
+
+        // Priority 1: Explicit "Open video" / "Play video" / "View video full screen" / "Video duration:" or .mp4 File/Artifact buttons
+        const btnCandidates = !chosen
+          ? Array.from(document.querySelectorAll("button, [role=button], a")).filter(
+              (el) => isAfterLastUser(el) && !isToolbarControl(el)
+            )
+          : [];
         for (let i = btnCandidates.length - 1; i >= 0; i--) {
           const b = btnCandidates[i];
           const lbl = [
@@ -2629,7 +2714,7 @@ class MusePainEngine {
     const isNowOpen = await page
       .evaluate(() => {
         const openDlgs = Array.from(
-          document.querySelectorAll('[role="dialog"], dialog[open], [data-hatch-video-fullscreen]')
+          document.querySelectorAll('[data-hatch-media-lightbox="true"], [role="dialog"], dialog[open], [data-hatch-video-fullscreen]')
         );
         for (const dlg of openDlgs) {
           const dr = dlg.getBoundingClientRect();
@@ -2869,7 +2954,7 @@ class MusePainEngine {
               if (el.closest('[data-testid*="status-panel"], [data-testid*="side-chats"], [class*="chat-user-bubble"]')) {
                 return false;
               }
-              if (el.closest('[role="dialog"], dialog, [data-hatch-video-fullscreen]')) {
+              if (el.closest('[data-hatch-media-lightbox="true"], [role="dialog"], dialog, [data-hatch-video-fullscreen]')) {
                 return true;
               }
               if (el.closest("form, nav, aside, header")) return false;
@@ -2880,12 +2965,16 @@ class MusePainEngine {
             const vids = Array.from(document.querySelectorAll("video")).filter(
               (v) =>
                 isAfterLastUserOrDialog(v) &&
+                !v.hasAttribute("data-hatch-avatar-layer") &&
+                !v.hasAttribute("data-hatch-avatar-slot") &&
+                v.getAttribute("aria-hidden") !== "true" &&
+                !v.closest('[data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"]') &&
                 !/\/videos\/avatars\/|workspace\/avatars\/|avatar/i.test(v.currentSrc || v.src || "")
             );
             const lastVid = vids[vids.length - 1];
             if (lastVid) {
               const msgWrap =
-                lastVid.closest('[role="dialog"], [data-hatch-video-fullscreen], [class*="group/msg"], [class*="group/message"]') ||
+                lastVid.closest('[data-hatch-media-lightbox="true"], [role="dialog"], [data-hatch-video-fullscreen], [data-hatch-video-wrapper="true"], [class*="group/msg"], [class*="group/message"]') ||
                 lastVid.parentElement;
               if (msgWrap) {
                 msgWrap.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
@@ -2894,6 +2983,13 @@ class MusePainEngine {
               lastVid.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
               lastVid.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
             }
+
+            const lightboxOpen = Array.from(
+              document.querySelectorAll('[data-hatch-media-lightbox="true"], [role="dialog"], dialog[open], [data-hatch-video-fullscreen]')
+            ).some((d) => {
+              const r = d.getBoundingClientRect();
+              return r.width > 120 && r.height > 80;
+            });
 
             const dlCandidates = Array.from(
               document.querySelectorAll('a[download], button, [role="button"], [role="menuitem"], [role="option"], a[href]')
@@ -2907,26 +3003,35 @@ class MusePainEngine {
             for (let i = dlCandidates.length - 1; i >= 0; i--) {
               const el = dlCandidates[i];
               if (el.closest('[data-testid*="landing-app-download"]')) continue;
-              const label = [
-                el.getAttribute("aria-label") || "",
-                el.getAttribute("title") || "",
-                el.getAttribute("data-testid") || "",
-                el.innerText || ""
-              ]
-                .join(" ")
-                .trim();
-              if (/download\s+app|tải\s*ứng\s*dụng/i.test(label)) continue;
+              if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+              const rawText = (el.innerText || "").trim();
+              const ariaLbl = (el.getAttribute("aria-label") || "").trim();
+              const titleLbl = (el.getAttribute("title") || "").trim();
+              const tidLbl = (el.getAttribute("data-testid") || "").trim();
+              const label = [ariaLbl, titleLbl, tidLbl, rawText].join(" ").trim();
+              const cleanTxt = (rawText || ariaLbl || titleLbl).trim();
+              if (
+                /download\s+app|tải\s*ứng\s*dụng|save\s+this\s+login|more\s+options|pop\s+turn|\b(?:copy|delete|close|share|reply)\b/i.test(
+                  label
+                )
+              ) {
+                continue;
+              }
               const inDeliverableScope = !!el.closest(
-                '[role="dialog"], dialog, [data-hatch-video-fullscreen], [data-testid*="attachment"], [data-testid*="artifact"]'
+                '[data-hatch-media-lightbox="true"], [role="dialog"], dialog, [data-hatch-video-fullscreen], [data-hatch-video-wrapper="true"], [data-hatch-thread-media], [data-testid*="attachment"], [data-testid*="artifact"]'
               );
+              const isMenuItem =
+                el.getAttribute("role") === "menuitem" || el.getAttribute("role") === "option";
+              const isSaveWord = /^(?:save|save\s+(?:video|file|media)|lưu(?:\s+video)?|保存|حفظ)$/i.test(cleanTxt);
               const isMenuItemDl =
-                (el.getAttribute("role") === "menuitem" || el.getAttribute("role") === "option") &&
-                /\b(?:download|tải\s*xuống|tải|下载|下載|تنزيل)\b/i.test(label);
+                isMenuItem &&
+                (/\b(?:download|tải\s*xuống|tải|下载|下載|تنزيل)\b/i.test(label) || (lightboxOpen && isSaveWord));
               const isExplicitVideoDl =
                 /download\s*video|tải\s*video|下载视频|下載影片|تنزيل الفيديو/i.test(label) ||
                 (el.tagName === "A" && el.hasAttribute("download"));
               const isGenericDlInCard =
-                inDeliverableScope && /\b(?:download|tải\s*xuống|tải|下载|下載|تنزيل)\b/i.test(label);
+                inDeliverableScope &&
+                (/\b(?:download|tải\s*xuống|tải|下载|下載|تنزيل)\b/i.test(label) || isSaveWord);
               if (isExplicitVideoDl || isGenericDlInCard || isMenuItemDl) {
                 try {
                   el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
@@ -2937,69 +3042,155 @@ class MusePainEngine {
                     ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
                     : { x: null, y: null };
                 el.click();
-                return { clicked: true, x: coords.x, y: coords.y };
+                return { clicked: true, x: coords.x, y: coords.y, isMenuItem };
               }
             }
             return null;
           })
           .catch(() => null);
 
-      const tryOpenBubbleMoreMenuDownload = async () => {
-        const morePt = await page
-          .evaluate(() => {
-            const allBubbles = Array.from(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')).filter(
-              (b) =>
-                !b.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]') &&
-                !b.parentElement?.closest('div[class*="hatch-chat-groupable-bubble"]')
-            );
-            let lastUserBubble = null;
-            for (const b of allBubbles) {
-              const cls = b.className || "";
-              const txt = (b.innerText || "").trim();
-              if (/chat-user-bubble/.test(cls) || (!/hatch-agent-bubble-bg|chat-agent-bubble/.test(cls) && /^You:\s/i.test(txt))) {
-                lastUserBubble = b;
+      // Hover the video wrapper / last agent message via real CDP mouse so Muse's hover-only "Download video" toolbar mounts cleanly
+      const hoverPt = await page
+        .evaluate(() => {
+          const wrappers = Array.from(document.querySelectorAll('[data-hatch-video-wrapper="true"]')).filter(
+            (el) => !el.closest('[data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"]')
+          );
+          const target =
+            wrappers[wrappers.length - 1] ||
+            Array.from(document.querySelectorAll('div[class*="group/msg"], div[class*="group/message"]')).pop();
+          if (!target) return null;
+          try {
+            target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+          } catch {}
+          const r = target.getBoundingClientRect();
+          return r.width > 4 && r.height > 4
+            ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(r.height / 2, 40)) }
+            : null;
+        })
+        .catch(() => null);
+      if (hoverPt) {
+        await page.mouse.move(hoverPt.x, hoverPt.y).catch(() => {});
+        await new Promise((r) => setTimeout(r, 180));
+      }
+
+      const tryOpenMoreMenuDownload = async () => {
+        // Poll up to ~4.5s for Lightbox "More options" trigger to become enabled if media preview is still loading
+        let moreInfo = null;
+        for (let waitTry = 0; waitTry < 15; waitTry++) {
+          moreInfo = await page
+            .evaluate(() => {
+              const openMenu = document.querySelector('[role="menu"]');
+              if (openMenu) {
+                const mr = openMenu.getBoundingClientRect();
+                if (mr.width > 20 && mr.height > 20) {
+                  return { menuAlreadyOpen: true };
+                }
               }
-            }
-            const agentBubbles = allBubbles.filter(
-              (b) => !lastUserBubble || Boolean(lastUserBubble.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
-            );
-            const lastAgentBubble = agentBubbles[agentBubbles.length - 1];
-            if (lastAgentBubble) {
-              const wrap = lastAgentBubble.closest('[class*="group/msg"], [class*="group/message"]') || lastAgentBubble;
-              wrap.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
-              wrap.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-            }
-            const btns = Array.from(document.querySelectorAll("button, [role=button]")).filter((el) => {
-              if (el.closest('form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"], [class*="chat-user-bubble"]')) {
-                return false;
-              }
-              if (lastUserBubble && !(lastUserBubble.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
-                return false;
-              }
+
+              // Priority A: Lightbox header's "More options" button ([data-hatch-media-lightbox="true"] / [role="dialog"] / [data-hatch-video-fullscreen])
+              const openDlgs = Array.from(
+                document.querySelectorAll('[data-hatch-media-lightbox="true"], [role="dialog"], dialog[open], [data-hatch-video-fullscreen]')
+              ).filter((d) => {
+                const r = d.getBoundingClientRect();
+                return r.width > 120 && r.height > 80;
+              });
               const moreRe = /^(?:more\s+options|more|tùy\s+chọn(?:\s+khác)?|更多.*)$/i;
-              const al = (el.getAttribute("aria-label") || "").trim();
-              const tt = (el.getAttribute("title") || "").trim();
-              const it = (el.innerText || "").trim();
-              const tid = (el.getAttribute("data-testid") || "").toLowerCase();
-              return moreRe.test(al) || moreRe.test(tt) || moreRe.test(it) || tid.includes("more-options");
-            });
-            const target = btns[btns.length - 1];
-            if (!target) return null;
-            try { target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); } catch {}
-            const r = target.getBoundingClientRect();
-            target.click();
-            return r.width > 2 && r.height > 2
-              ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
-              : { x: null, y: null };
-          })
-          .catch(() => null);
-        if (!morePt) return null;
-        await new Promise((r) => setTimeout(r, 400));
+              const isMoreBtn = (el) => {
+                const al = (el.getAttribute("aria-label") || "").trim();
+                const tt = (el.getAttribute("title") || "").trim();
+                const it = (el.innerText || "").trim();
+                const tid = (el.getAttribute("data-testid") || "").toLowerCase();
+                return moreRe.test(al) || moreRe.test(tt) || moreRe.test(it) || tid.includes("more-options");
+              };
+
+              for (let i = openDlgs.length - 1; i >= 0; i--) {
+                const dlg = openDlgs[i];
+                const dlgBtns = Array.from(dlg.querySelectorAll("button, [role=button]")).filter(isMoreBtn);
+                for (const btn of dlgBtns) {
+                  const disabled = btn.disabled || btn.getAttribute("aria-disabled") === "true" || btn.getAttribute("aria-busy") === "true";
+                  if (disabled) return { waitDisabled: true };
+                  try { btn.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); } catch {}
+                  const r = btn.getBoundingClientRect();
+                  if (r.width > 2 && r.height > 2) {
+                    return {
+                      inLightbox: true,
+                      x: Math.round(r.left + r.width / 2),
+                      y: Math.round(r.top + r.height / 2)
+                    };
+                  }
+                }
+              }
+
+              // Priority B: Chat bubble's "More options" button
+              const allBubbles = Array.from(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')).filter(
+                (b) =>
+                  !b.closest('[data-testid*="status-panel"], [data-testid*="side-chats"]') &&
+                  !b.parentElement?.closest('div[class*="hatch-chat-groupable-bubble"]')
+              );
+              let lastUserBubble = null;
+              for (const b of allBubbles) {
+                const cls = b.className || "";
+                const txt = (b.innerText || "").trim();
+                if (/chat-user-bubble/.test(cls) || (!/hatch-agent-bubble-bg|chat-agent-bubble/.test(cls) && /^You:\s/i.test(txt))) {
+                  lastUserBubble = b;
+                }
+              }
+              const agentBubbles = allBubbles.filter(
+                (b) => !lastUserBubble || Boolean(lastUserBubble.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+              );
+              const lastAgentBubble = agentBubbles[agentBubbles.length - 1];
+              if (lastAgentBubble) {
+                const wrap = lastAgentBubble.closest('[class*="group/msg"], [class*="group/message"]') || lastAgentBubble;
+                wrap.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+                wrap.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+              }
+              const btns = Array.from(document.querySelectorAll("button, [role=button]")).filter((el) => {
+                if (el.closest('form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"], [class*="chat-user-bubble"]')) {
+                  return false;
+                }
+                if (lastUserBubble && !(lastUserBubble.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                  return false;
+                }
+                return isMoreBtn(el);
+              });
+              const target = btns[btns.length - 1];
+              if (!target) return null;
+              if (target.disabled || target.getAttribute("aria-disabled") === "true") return { waitDisabled: true };
+              try { target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); } catch {}
+              const r = target.getBoundingClientRect();
+              return r.width > 2 && r.height > 2
+                ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+                : null;
+            })
+            .catch(() => null);
+
+          if (!moreInfo || !moreInfo.waitDisabled) break;
+          await new Promise((r) => setTimeout(r, 300));
+        }
+
+        if (!moreInfo || moreInfo.waitDisabled) return null;
+
+        if (!moreInfo.menuAlreadyOpen && Number.isFinite(moreInfo.x) && Number.isFinite(moreInfo.y)) {
+          // Radix DropdownMenuTrigger opens on pointerdown: send ONE trusted CDP mouse click (do NOT combine DOM .click() + mouse.click!)
+          await page.mouse.move(moreInfo.x, moreInfo.y).catch(() => {});
+          await page.mouse.click(moreInfo.x, moreInfo.y).catch(() => {});
+          await new Promise((r) => setTimeout(r, 350));
+        }
+
         let hit = await clickDownloadInDom();
-        if (!hit && Number.isFinite(morePt.x) && Number.isFinite(morePt.y)) {
-          await page.mouse.click(morePt.x, morePt.y).catch(() => {});
-          await new Promise((r) => setTimeout(r, 400));
-          hit = await clickDownloadInDom();
+        if (hit && hit.isMenuItem && Number.isFinite(hit.x) && Number.isFinite(hit.y)) {
+          await new Promise((r) => setTimeout(r, 220));
+          const menuStillOpen = await page
+            .evaluate(() => {
+              const m = document.querySelector('[role="menu"]');
+              if (!m) return false;
+              const r = m.getBoundingClientRect();
+              return r.width > 20 && r.height > 20;
+            })
+            .catch(() => false);
+          if (menuStillOpen) {
+            await page.mouse.click(hit.x, hit.y).catch(() => {});
+          }
         }
         return hit;
       };
@@ -3013,6 +3204,9 @@ class MusePainEngine {
         })
         .catch(() => {});
 
+      const dlBlobCountBefore = await page
+        .evaluate(() => (Array.isArray(window.__painCapturedDownloadBlobs) ? window.__painCapturedDownloadBlobs.length : 0))
+        .catch(() => 0);
       const blobCountBefore = await page
         .evaluate(() => (Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs.length : 0))
         .catch(() => 0);
@@ -3021,15 +3215,20 @@ class MusePainEngine {
         .catch(() => 0);
       const urlCountBefore = videoCapture?.urls?.length || 0;
 
-      // Retry clickDownloadInDom up to 3 times spaced by 1600ms if Lightbox is still mounting ("Loading video")
+      // 1) Try direct visible "Download video" (e.g. Hover toolbar) or explicit Lightbox Save button first
       let clickedMeta = await clickDownloadInDom();
-      for (let retry = 0; !clickedMeta && retry < 3; retry++) {
-        await this._tryOpenLazyVideoCard(page, videoCapture);
-        await new Promise((r) => setTimeout(r, 1600));
-        clickedMeta = await clickDownloadInDom();
-      }
+      // 2) Immediately check Lightbox/bubble "More options" -> "Save" / "Download" when no direct button is mounted yet
       if (!clickedMeta) {
-        clickedMeta = await tryOpenBubbleMoreMenuDownload();
+        clickedMeta = await tryOpenMoreMenuDownload();
+      }
+      // 3) Retry opening lazy card + checking direct/menu up to 2 times if Lightbox/DOM was still loading
+      for (let retry = 0; !clickedMeta && retry < 2; retry++) {
+        await this._tryOpenLazyVideoCard(page, videoCapture);
+        await new Promise((r) => setTimeout(r, 1400));
+        clickedMeta = await clickDownloadInDom();
+        if (!clickedMeta) {
+          clickedMeta = await tryOpenMoreMenuDownload();
+        }
       }
 
       if (!clickedMeta) {
@@ -3045,6 +3244,24 @@ class MusePainEngine {
 
       while (Date.now() < tEnd) {
         await new Promise((r) => setTimeout(r, 450));
+
+        // Extend timeout up to 120s while Muse Lightbox / Download button shows active async Noise fetch (aria-busy="true")
+        const isBusySaving = await page
+          .evaluate(() => {
+            const busyEl = document.querySelector(
+              '[data-hatch-media-lightbox="true"] [aria-busy="true"], [role="dialog"] [aria-busy="true"], button[aria-busy="true"]'
+            );
+            if (busyEl) return true;
+            const dlgs = document.querySelectorAll('[data-hatch-media-lightbox="true"], [role="dialog"]');
+            for (const d of dlgs) {
+              if (/\b(?:saving|downloading|preparing|loading\s+video)\b/i.test(d.innerText || "")) return true;
+            }
+            return false;
+          })
+          .catch(() => false);
+        if (isBusySaving) {
+          tEnd = Math.min(hardMaxEnd, Math.max(tEnd, Date.now() + 25000));
+        }
 
         // 1) Check CDP download folder (including active .crdownload progress extension up to 120s)
         const files = fs.readdirSync(dlDir);
@@ -3074,11 +3291,14 @@ class MusePainEngine {
           try { fs.unlinkSync(dstPath); } catch {}
         }
 
-        // 2) Check if clicking "Download video" created a JS Blob via URL.createObjectURL
-        const blobCountNow = await page
-          .evaluate(() => (Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs.length : 0))
-          .catch(() => 0);
-        if (blobCountNow > blobCountBefore) {
+        // 2) Check if clicking Save/Download captured an <a download href="blob:..."> Blob or URL.createObjectURL Blob (survives synchronous revokeObjectURL!)
+        const blobCounts = await page
+          .evaluate(() => ({
+            dlBlob: Array.isArray(window.__painCapturedDownloadBlobs) ? window.__painCapturedDownloadBlobs.length : 0,
+            vidBlob: Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs.length : 0
+          }))
+          .catch(() => ({ dlBlob: 0, vidBlob: 0 }));
+        if (blobCounts.dlBlob > dlBlobCountBefore || blobCounts.vidBlob > blobCountBefore) {
           try {
             const res = await this._streamCapturedWindowBlobToFile(page, dstPath);
             if (await this._verifyValidMp4File(dstPath)) return res;
@@ -3086,7 +3306,7 @@ class MusePainEngine {
           } catch {}
         }
 
-        // 3) Check if clicking Download triggered HTMLAnchorElement.prototype.click with a fetchable href
+        // 3) Check if clicking Download triggered HTMLAnchorElement.prototype.click with a fetchable href or blob: map entry
         const dlInfo = await page
           .evaluate((prevCnt) => {
             const arr = Array.isArray(window.__painCapturedDownloads) ? window.__painCapturedDownloads : [];
@@ -3098,6 +3318,13 @@ class MusePainEngine {
           .catch(() => ({ len: dlCountBefore, href: "" }));
         const latestDlHref = dlInfo.href || "";
         if (latestDlHref && !this._isMuseAvatarOrUiUrl(latestDlHref)) {
+          if (/^blob:/i.test(latestDlHref)) {
+            try {
+              const res = await this._streamCapturedWindowBlobToFile(page, dstPath, latestDlHref);
+              if (await this._verifyValidMp4File(dstPath)) return res;
+              try { fs.unlinkSync(dstPath); } catch {}
+            } catch {}
+          }
           try {
             const res = await this._fetchPageUrlToFile(page, latestDlHref, dstPath);
             if (await this._verifyValidMp4File(dstPath)) return res;
@@ -3113,12 +3340,14 @@ class MusePainEngine {
           }
         }
 
-        // If DOM click on button didn't start any download after 1.5s, click its coordinates via trusted CDP mouse
+        // If DOM click on non-menu button didn't start any download after 1.5s, click its coordinates via trusted CDP mouse
         if (
           !triedMouseDlFallback &&
+          !isBusySaving &&
           Date.now() - startWaitAt > 1500 &&
           files.length === 0 &&
-          blobCountNow === blobCountBefore &&
+          blobCounts.dlBlob === dlBlobCountBefore &&
+          blobCounts.vidBlob === blobCountBefore &&
           dlInfo.len === dlCountBefore &&
           (videoCapture?.urls?.length || 0) === urlCountBefore &&
           Number.isFinite(clickedMeta.x) &&
@@ -3369,7 +3598,7 @@ class MusePainEngine {
           throw new Error(`Tải trang Muse.ai (${account.name}) quá thời gian chờ.`);
         }
 
-        await this._waitWsReady(page, 20000, signal);
+        await this._waitWsReady(page, 30000, signal);
       }, 4);
 
       // Serialize the Side Chat creation + attachment + prompt submission per-account
@@ -3542,15 +3771,18 @@ class MusePainEngine {
               const bTxt = (b.innerText || "").trim();
               const dSec = parseDur(bTxt);
               const hasMp4ArtifactText = /\b[\w.-]+\.(?:mp4|webm|mov)\b/i.test(bTxt) && !/ffmpeg|running|executing/i.test(bTxt);
-              const hasOpenVideoBtn = Array.from(b.querySelectorAll("button, [role=button], a")).some((el) => {
-                const lbl = [
-                  el.getAttribute("aria-label") || "",
-                  el.getAttribute("title") || "",
-                  el.getAttribute("data-testid") || "",
-                  el.innerText || ""
-                ].join(" ");
-                return deliverableLblRe.test(lbl);
-              });
+              const hasVideoWrapper = !!b.querySelector('[data-hatch-video-wrapper="true"]');
+              const hasOpenVideoBtn =
+                hasVideoWrapper ||
+                Array.from(b.querySelectorAll("button, [role=button], a")).some((el) => {
+                  const lbl = [
+                    el.getAttribute("aria-label") || "",
+                    el.getAttribute("title") || "",
+                    el.getAttribute("data-testid") || "",
+                    el.innerText || ""
+                  ].join(" ");
+                  return deliverableLblRe.test(lbl);
+                });
               if (dSec > 0 || hasOpenVideoBtn || hasMp4ArtifactText) {
                 videoCardCount += 1;
                 if (dSec > maxCardDurSec) maxCardDurSec = dSec;
@@ -3561,17 +3793,18 @@ class MusePainEngine {
             if (videoCardCount === 0 && lastUserBubble) {
               const extraOpenBtns = Array.from(
                 document.querySelectorAll(
-                  'button, [role=button], a[href], [data-testid^="hatch-chat-attachment-presentation-"], [data-testid*="artifact"]'
+                  '[data-hatch-video-wrapper="true"], button, [role=button], a[href], [data-testid^="hatch-chat-attachment-presentation-"], [data-testid*="artifact"]'
                 )
               ).filter((el) => {
                 if (
                   el.closest(
-                    'form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"], [class*="chat-user-bubble"]'
+                    'form, nav, aside, header, [data-testid*="status-panel"], [data-testid*="side-chats"], [data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"], [class*="chat-user-bubble"]'
                   )
                 ) {
                   return false;
                 }
                 if (!(lastUserBubble.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+                if (el.getAttribute("data-hatch-video-wrapper") === "true") return true;
                 const lbl = [
                   el.getAttribute("aria-label") || "",
                   el.getAttribute("title") || "",
@@ -3590,7 +3823,7 @@ class MusePainEngine {
             }
 
             const openDlg = Array.from(
-              document.querySelectorAll('[role="dialog"], dialog[open], [data-hatch-video-fullscreen]')
+              document.querySelectorAll('[data-hatch-media-lightbox="true"], [role="dialog"], dialog[open], [data-hatch-video-fullscreen]')
             ).find((dlg) => {
               const dr = dlg.getBoundingClientRect();
               return dr.width > 120 && dr.height > 80;
@@ -3600,13 +3833,14 @@ class MusePainEngine {
               isLightboxOpen && /loading\s+video|loading\s+preview|preparing|đang\s+tải/i.test(openDlg.innerText || "");
 
             const hasDownloadBtn = Array.from(
-              document.querySelectorAll("a[download], button, [role=button]")
+              document.querySelectorAll("a[download], button, [role=button], [role=menuitem]")
             ).some((el) => {
+              if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
               if (el.closest('[data-testid*="status-panel"], [data-testid*="side-chats"], [class*="chat-user-bubble"]')) {
                 return false;
               }
               const inDlg = !!el.closest(
-                '[role="dialog"], dialog, [data-hatch-video-fullscreen], [data-testid*="attachment"], [data-testid*="artifact"]'
+                '[data-hatch-media-lightbox="true"], [role="dialog"], dialog, [data-hatch-video-fullscreen], [data-testid*="attachment"], [data-testid*="artifact"]'
               );
               if (!inDlg && el.closest("form, nav, aside, header")) {
                 return false;
@@ -3614,27 +3848,30 @@ class MusePainEngine {
               if (!inDlg && lastUserBubble && !(lastUserBubble.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
                 return false;
               }
-              const lbl = [
-                el.getAttribute("aria-label") || "",
-                el.getAttribute("title") || "",
-                el.innerText || ""
-              ].join(" ");
+              const rawTxt = (el.innerText || "").trim();
+              const ariaLbl = (el.getAttribute("aria-label") || "").trim();
+              const titleLbl = (el.getAttribute("title") || "").trim();
+              const lbl = [ariaLbl, titleLbl, rawTxt].join(" ").trim();
+              const cleanTxt = (rawTxt || ariaLbl || titleLbl).trim();
               const inDelivBub =
                 inDlg ||
                 (() => {
                   const b = el.closest('div[class*="hatch-chat-groupable-bubble"]');
-                  return !!(b && deliverableLblRe.test(b.innerText || ""));
+                  return !!(b && (deliverableLblRe.test(b.innerText || "") || b.querySelector('[data-hatch-video-wrapper="true"]')));
                 })();
               return (
                 /download\s*video|tải\s*video|下载视频|下載影片|تنزيل الفيديو/i.test(lbl) ||
                 (inDelivBub && /\b(?:download|tải\s*xuống|tải|下载|下載|تنزيل)\b/i.test(lbl)) ||
+                (inDlg &&
+                  (/^(?:save|save\s+(?:video|file|media)|lưu(?:\s+video)?|保存|حفظ)$/i.test(cleanTxt) ||
+                    /more\s+options/i.test(ariaLbl || titleLbl))) ||
                 (el.tagName === "A" && el.hasAttribute("download"))
               );
             });
 
-            const capturedBlobCount = Array.isArray(window.__painCapturedVideoBlobs)
-              ? window.__painCapturedVideoBlobs.length
-              : 0;
+            const capturedBlobCount =
+              (Array.isArray(window.__painCapturedDownloadBlobs) ? window.__painCapturedDownloadBlobs.length : 0) +
+              (Array.isArray(window.__painCapturedVideoBlobs) ? window.__painCapturedVideoBlobs.length : 0);
             const dlArr = Array.isArray(window.__painCapturedDownloads) ? window.__painCapturedDownloads : [];
             const capturedDlHref = dlArr.length > 0 ? dlArr[dlArr.length - 1].href || "" : "";
 
@@ -3689,8 +3926,19 @@ class MusePainEngine {
             // Collect any non-deliverable / UI / avatar <video> srcs currently mounted so they get dynamically blacklisted
             const nonDeliverableVideoSrcs = Array.from(document.querySelectorAll("video"))
               .filter((v) => {
-                if (v.closest('[role="dialog"], dialog, [data-hatch-video-fullscreen]')) return false;
-                if (v.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return false;
+                const isExplicitAvatar =
+                  v.hasAttribute("data-hatch-avatar-layer") ||
+                  v.hasAttribute("data-hatch-avatar-slot") ||
+                  v.getAttribute("aria-hidden") === "true" ||
+                  !!v.closest('[data-hatch-avatar-stage], [data-hatch-avatar-host], [aria-hidden="true"]');
+                if (isExplicitAvatar) return true;
+                if (
+                  v.closest(
+                    '[data-hatch-video-wrapper="true"], [data-hatch-thread-media], [data-hatch-media-lightbox="true"], [role="dialog"], dialog, [data-hatch-video-fullscreen], [data-testid^="hatch-chat-attachment-presentation-"]'
+                  )
+                ) {
+                  return false;
+                }
                 if (v.controls || v.hasAttribute("controls")) return false;
                 const bub = v.closest('div[class*="hatch-chat-groupable-bubble"]');
                 if (
