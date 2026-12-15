@@ -586,6 +586,28 @@ async function bootstrap() {
   const apiOrigin = browserServerHandle.origin || "http://127.0.0.1:3001";
   addMainLog("info", `Browser server ready at ${apiOrigin}`);
 
+  // Persist local MCP bridge connection descriptor for pain-mcp-server.cjs (verified on every call against Cloud License + Ed25519 MCP ACL)
+  const mcpSecret = crypto.randomBytes(32).toString("hex");
+  try {
+    fs.writeFileSync(
+      path.join(USER_DATA_DIR, "mcp-connection.json"),
+      JSON.stringify(
+        {
+          apiOrigin,
+          sessionToken,
+          mcpSecret,
+          appRoot: APP_ROOT,
+          deviceInfo: getDeviceInfo(),
+          pid: process.pid,
+          startedAt: new Date().toISOString()
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+  } catch {}
+
   // Automatically attach X-Phoma-Local-Session header to all requests from the renderer to apiOrigin
   session.defaultSession.webRequest.onBeforeSendHeaders(
     { urls: [`${apiOrigin}/*`, "http://127.0.0.1:3001/*"] },
@@ -666,6 +688,47 @@ async function bootstrap() {
 
   mainWindow.webContents.on("did-finish-load", async () => {
     writeDebug("[Renderer did-finish-load] fired");
+    const syncRendererAuthToMcpState = async () => {
+      try {
+        const tok = await mainWindow.webContents.executeJavaScript(
+          `localStorage.getItem("phoma_license_access_token") || ""`
+        );
+        if (tok && tok !== LEGACY_OFFLINE_TOKEN) {
+          const authFile = path.join(USER_DATA_DIR, "mcp-auth-state.json");
+          let prevTok = "";
+          if (fs.existsSync(authFile)) {
+            try {
+              prevTok = JSON.parse(fs.readFileSync(authFile, "utf8"))?.accessToken || "";
+            } catch {}
+          }
+          if (tok !== prevTok) {
+            fs.writeFileSync(
+              authFile,
+              JSON.stringify(
+                {
+                  accessToken: tok,
+                  deviceInfo: getDeviceInfo(),
+                  updatedAt: new Date().toISOString()
+                },
+                null,
+                2
+              ),
+              "utf8"
+            );
+          }
+        }
+      } catch {}
+    };
+    syncRendererAuthToMcpState();
+    const mcpAuthSyncTimer = setInterval(() => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        clearInterval(mcpAuthSyncTimer);
+        return;
+      }
+      syncRendererAuthToMcpState();
+    }, 8000);
+    mcpAuthSyncTimer.unref?.();
+
     setTimeout(async () => {
       try {
         const htmlSnap = await mainWindow.webContents.executeJavaScript(`({
