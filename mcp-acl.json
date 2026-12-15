@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "allowedUsers": [
+    "admin"
+  ],
+  "updatedAt": "2026-12-15T03:15:05.203Z",
+  "token": "mcp_acl_v1.eyJ2IjoxLCJhbGxvd2VkVXNlcnMiOlsiYWRtaW4iXSwidXBkYXRlZEF0IjoiMjAyNi0xMi0xNVQwMzoxNTowNS4yMDNaIn0.xmFc8WXVlFza08Jr8daKoAvq5KWPEwrcicbdj6gcBkAnRF3QWj4k1pbTtp_vs5nUGoPeKoEZYg_3XiAUyElMDQ"
+}
