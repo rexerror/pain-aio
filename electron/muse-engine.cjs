@@ -77,21 +77,26 @@ const ESSENTIAL_COOKIES = ["hatch_sess", "hatch_native_auth_device"];
 
 // Tier 1: Unmistakable Muse system banners / tool error codes (safe to abort immediately when no video attached)
 const HARD_SYSTEM_QUOTA_RE = new RegExp(
-  "you['’]?ve\\s+reached\\s+your\\s+usage\\s+limit" +
+  "you['’]?ve\\s+reached\\s+your\\s+(?:daily\\s+|weekly\\s+|24[\\s\\-]*hour\\s+)?(?:video\\s+)?(?:generation\\s+|creation\\s+|usage\\s+)?limit" +
   "|upgrade\\s+now\\s+or\\s+invite\\s+friends\\s+to\\s+get\\s+more\\s+muse\\s+tokens" +
+  "|upgrade\\s+now\\s+to\\s+create\\s+more\\s+videos" +
   "|your\\s+full\\s+weekly\\s+usage\\s+will\\s+reset" +
   "|no\\s+remaining\\s+usage" +
-  "|video_daily_budget_exhausted|daily_budget_exhausted",
+  "|video_daily_budget_exhausted|daily_budget_exhausted|video_limit_reached|quota_exceeded",
   "i"
 );
 
 // Tier 2: Natural-language agent quota explanations (checked only after generation stops with zero video output)
 const AGENT_QUOTA_REPLY_RE = new RegExp(
-  "(?:reached|hit|exceeded)\\s+(?:the\\s+|your\\s+)?(?:24[\\s\\-]*hour|daily|weekly)\\s+(?:video\\s+)?(?:generation\\s+|usage\\s+)?limit" +
-  "|daily\\s+(?:video\\s+)?limit\\s+reached" +
-  "|out\\s+of\\s+(?:muse\\s+)?(?:credits|tokens)" +
-  "|insufficient\\s+(?:muse\\s+)?(?:credits|tokens)" +
-  "|no\\s+more\\s+(?:muse\\s+)?tokens\\s+(?:left|remaining|available)" +
+  "(?:reached|hit|exceeded|at)\\s+(?:the\\s+|your\\s+)?(?:24[\\s\\-]*hour\\s+|daily\\s+|weekly\\s+)?(?:video\\s+)?(?:generation\\s+|creation\\s+|usage\\s+)?limit" +
+  "|(?:your\\s+|the\\s+)?video\\s+(?:generation\\s+|creation\\s+|usage\\s+|tool\\s+)?limit\\s+(?:for\\s+(?:the\\s+)?(?:last|past)\\s+24|in\\s+(?:the\\s+)?(?:last|past)\\s+24|for\\s+today|has\\s+been\\s+(?:reached|hit|exceeded)|is\\s+(?:reached|exhausted|up)|was\\s+(?:reached|hit|exceeded))" +
+  "|video\\s+(?:generation\\s+|creation\\s+|usage\\s+|tool\\s+)?limit[^\\n]{0,90}(?:24\\s*(?:hours?|hrs?|h\\b)|24[\\s\\-]*hour|daily|today|reset|try\\s+again)" +
+  "|(?:limit\\s+for\\s+(?:the\\s+)?(?:last|past)\\s+24\\s*(?:hours?|hrs?))[^\\n]{0,70}video" +
+  "|daily\\s+(?:video\\s+)?(?:generation\\s+)?limit\\s+(?:reached|hit|exceeded|is\\s+up)" +
+  "|(?:can['’]?t|cannot|unable\\s+to)\\s+(?:generate|create|make|render)\\s+(?:any\\s+)?more\\s+videos?\\s+(?:today|right\\s+now|until|for\\s+(?:the\\s+next|24))" +
+  "|out\\s+of\\s+(?:muse\\s+|video\\s+)?(?:credits|tokens|quota|generations)" +
+  "|insufficient\\s+(?:muse\\s+|video\\s+)?(?:credits|tokens|quota)" +
+  "|no\\s+more\\s+(?:muse\\s+|video\\s+)?(?:tokens|credits|generations|videos)\\s+(?:left|remaining|available)" +
   "|(?:đã\\s+)?(?:đạt|chạm|vượt|hết)\\s+(?:giới\\s+hạn|hạn\\s+mức|lượt)\\s+(?:tạo\\s+)?video\\s*(?:trong\\s+24|hàng\\s+ngày|ngày|tuần)?" +
   "|hết\\s+(?:lượt|quota|hạn\\s+mức)\\s+tạo\\s+video" +
   "|(?:视频日额度|日额度|每周额度|视频额度)(?:已用完|已经用完|不足)" +
@@ -449,8 +454,14 @@ async function renewSessionHttp(cookies = {}, expires = {}, wakeVm = true) {
     timeoutMs: 12000
   });
 
-  if (r.statusCode === 401) {
-    const err = new Error("Phiên Muse-Pain đã hết hạn (HTTP 401), vui lòng đăng nhập lại.");
+  if (
+    r.statusCode === 401 ||
+    r.statusCode === 403 ||
+    (r.json && /^(?:unauthenticated|logged_out|unauthorized|banned|suspended)$/i.test(String(r.json.status || "")))
+  ) {
+    const err = new Error(
+      `Tài khoản bị tự động đăng xuất khỏi Muse.ai (HTTP ${r.statusCode}${r.json?.status ? " · " + r.json.status : ""}).`
+    );
     err.isAuthError = true;
     throw err;
   }
@@ -1234,28 +1245,96 @@ class MusePainEngine {
     return memCool > nowMs;
   }
 
-  _markAccountQuotaExhausted(account, rawText, nowMs = Date.now()) {
+  _getSiblingSameIdentityAccounts(account) {
+    if (!account) return [];
+    const vmKey = String(account.vmId || "").trim();
+    const savedKey = String(account.savedAccountId || "").trim();
+    if (!vmKey && !savedKey) return [account];
+    return this.accounts.filter((a) => {
+      if (a.id === account.id) return true;
+      if (vmKey && a.vmId && String(a.vmId).trim() === vmKey) return true;
+      if (savedKey && a.savedAccountId && String(a.savedAccountId).trim() === savedKey) return true;
+      return false;
+    });
+  }
+
+  _markAccountDead(account, reason = "Tài khoản bị tự động đăng xuất khỏi Muse.ai", sceneNum = null) {
+    if (!account) return;
+    const nowIso = new Date().toISOString();
+    const cleanReason = stripBidiControls(String(reason || "Bị tự động đăng xuất khỏi Muse.ai"))
+      .replace(/^TK\s*Die\s*[:—\-]\s*/i, "")
+      .slice(0, 150);
+    const scenePrefix = sceneNum ? `[Cảnh #${sceneNum}] ` : "";
+    const siblings = this._getSiblingSameIdentityAccounts(account);
+    for (const target of siblings) {
+      this.accountQuotaCooldownUntil.delete(target.id);
+      target.hadLoggedIn = true;
+      target.isDead = true;
+      target.quotaStatus = "account_dead";
+      target.quotaType = null;
+      target.quotaResetAt = null;
+      target.quotaExhaustedAt = null;
+      target.lastLoginStatus = "logged_out";
+      target.quotaMessage = `TK Die — ${cleanReason}`;
+      target.lastErrorNote = `${scenePrefix}TK Die: ${cleanReason}`.slice(0, 180);
+      target.lastErrorAt = nowIso;
+      target.updatedAt = nowIso;
+    }
+    this._saveAccounts();
+  }
+
+  _recordAccountErrorNote(account, noteText, sceneNum = null) {
+    if (!account || !noteText) return;
+    const nowIso = new Date().toISOString();
+    const accLbl = account.accountName || account.email || account.name || "";
+    let clean = stripBidiControls(String(noteText));
+    if (accLbl) {
+      const esc = accLbl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      clean = clean.replace(new RegExp(`^(?:\\[\\s*(?:TK:\\s*)?${esc}\\s*\\]\\s*|Tài\\s+khoản\\s+${esc}\\s+)`, "i"), "");
+    }
+    const scenePrefix = sceneNum ? `[Cảnh #${sceneNum}] ` : "";
+    account.lastErrorNote = `${scenePrefix}${clean}`.slice(0, 180);
+    account.lastErrorAt = nowIso;
+    this._saveAccounts();
+  }
+
+  _markAccountQuotaExhausted(account, rawText, nowMs = Date.now(), sceneNum = null) {
     if (!account) return;
     const info = parseMuseQuotaReset(rawText, nowMs);
-    account.quotaStatus = "quota_exhausted";
-    account.quotaType = info.quotaType;
-    account.quotaExhaustedAt = new Date(nowMs).toISOString();
-    account.quotaResetAt = info.quotaResetAt;
-    account.quotaMessage =
+    const exIso = new Date(nowMs).toISOString();
+    const msg =
       (info.quotaType === "weekly_tokens" ? "Hết Token tuần: " : "Hết giới hạn video 24h: ") +
       (info.cleanSummary || "Hết lượt tạo video").slice(0, 140);
-    this.accountQuotaCooldownUntil.set(account.id, info.resetAtMs);
+    const scenePrefix = sceneNum ? `[Cảnh #${sceneNum}] ` : "";
+    const siblings = this._getSiblingSameIdentityAccounts(account);
+    for (const target of siblings) {
+      target.quotaStatus = "quota_exhausted";
+      target.quotaType = info.quotaType;
+      target.quotaExhaustedAt = exIso;
+      target.quotaResetAt = info.quotaResetAt;
+      target.quotaMessage = msg;
+      target.lastErrorNote = `${scenePrefix}${msg}`.slice(0, 180);
+      target.lastErrorAt = exIso;
+      this.accountQuotaCooldownUntil.set(target.id, info.resetAtMs);
+    }
     this._saveAccounts();
   }
 
   _clearAccountQuota(account) {
     if (!account) return;
-    this.accountQuotaCooldownUntil.delete(account.id);
-    account.quotaStatus = "ok";
-    account.quotaType = null;
-    account.quotaMessage = null;
-    account.quotaExhaustedAt = null;
-    account.quotaResetAt = null;
+    const siblings = this._getSiblingSameIdentityAccounts(account);
+    for (const target of siblings) {
+      this.accountQuotaCooldownUntil.delete(target.id);
+      if (!target.isDead && target.quotaStatus !== "account_dead") {
+        target.quotaStatus = "ok";
+        target.quotaMessage = null;
+      }
+      target.quotaType = null;
+      target.quotaExhaustedAt = null;
+      target.quotaResetAt = null;
+      target.lastErrorNote = null;
+      target.lastErrorAt = null;
+    }
   }
 
   async _renewAccountSessionSafe(account) {
@@ -1278,7 +1357,9 @@ class MusePainEngine {
       if (renewed.cookies) account.cookies = { ...(account.cookies || {}), ...renewed.cookies };
       if (renewed.cookies_exp) account.cookies_exp = { ...(account.cookies_exp || {}), ...renewed.cookies_exp };
       if (renewed.vm_id) account.vmId = renewed.vm_id;
-      if (account.quotaStatus === "token_expired") {
+      account.hadLoggedIn = true;
+      account.isDead = false;
+      if (account.quotaStatus === "token_expired" || account.quotaStatus === "account_dead") {
         account.quotaStatus = "ok";
         account.quotaMessage = null;
       }
@@ -1289,10 +1370,7 @@ class MusePainEngine {
       }
     } catch (err) {
       if (err && err.isAuthError) {
-        account.quotaStatus = "token_expired";
-        account.quotaMessage = "Hết hạn Token (Cần đăng nhập lại)";
-        account.lastLoginStatus = "logged_out";
-        this._saveAccounts();
+        this._markAccountDead(account, err.message || "Phiên đăng nhập bị tự động đăng xuất / khóa");
       }
     } finally {
       release();
@@ -1482,6 +1560,37 @@ class MusePainEngine {
             ? `Tài khoản ${idx + 1}`
             : rawName;
 
+      const hasEssential = ESSENTIAL_COOKIES.every((k) => !!a.cookies?.[k]);
+      const hadLoggedIn = Boolean(
+        a.hadLoggedIn ||
+          a.isDead ||
+          quotaStatus === "account_dead" ||
+          quotaStatus === "token_expired" ||
+          a.lastLoginStatus === "logged_in" ||
+          resolvedAccName ||
+          a.vmId ||
+          a.savedAccountId ||
+          a.contact ||
+          a.email ||
+          Number(a.successCount) > 0 ||
+          hasEssential
+      );
+      let isDead = Boolean(a.isDead || quotaStatus === "account_dead");
+      let lastLoginStatus = a.lastLoginStatus || "logged_out";
+
+      if (
+        hadLoggedIn &&
+        lastLoginStatus !== "checking" &&
+        (isDead ||
+          quotaStatus === "token_expired" ||
+          (lastLoginStatus === "logged_out" && !hasEssential))
+      ) {
+        isDead = true;
+        quotaStatus = "account_dead";
+        lastLoginStatus = "logged_out";
+        quotaMessage = quotaMessage || "TK Die — Tài khoản đã bị tự động đăng xuất khỏi Muse.ai";
+      }
+
       return {
         id,
         provider: "muse",
@@ -1496,12 +1605,16 @@ class MusePainEngine {
         active: !!a.active,
         createdAt: a.createdAt || new Date().toISOString(),
         updatedAt: a.updatedAt || new Date().toISOString(),
-        lastLoginStatus: a.lastLoginStatus || "logged_out",
+        hadLoggedIn,
+        isDead,
+        lastLoginStatus,
         quotaStatus,
         quotaType,
         quotaMessage,
         quotaExhaustedAt,
         quotaResetAt,
+        lastErrorNote: a.lastErrorNote || null,
+        lastErrorAt: a.lastErrorAt || null,
         successCount: Number(a.successCount) || 0,
         cookies: a.cookies || {},
         cookies_exp: a.cookies_exp || {}
@@ -1529,15 +1642,28 @@ class MusePainEngine {
   listPublicAccounts() {
     const nowMs = Date.now();
     let needsSave = false;
-    const list = this.accounts.map((acc) => {
+
+    // Detect duplicate slots logged into the exact same Meta/Muse identity (vmId or savedAccountId)
+    const identityGroups = new Map();
+    this.accounts.forEach((acc, slotIdx) => {
+      const idKey = String(acc.vmId || acc.savedAccountId || "").trim();
+      if (!idKey) return;
+      if (!identityGroups.has(idKey)) identityGroups.set(idKey, []);
+      identityGroups.get(idKey).push({ id: acc.id, slotNum: slotIdx + 1 });
+    });
+
+    const list = this.accounts.map((acc, slotIdx) => {
       const { cookies, cookies_exp, ...pub } = acc;
       let quotaStatus = pub.quotaStatus || "ok";
       let quotaType = pub.quotaType || null;
       let quotaMessage = pub.quotaMessage || null;
       let quotaResetAt = pub.quotaResetAt || null;
       let quotaRemainingMs = 0;
+      let isDead = Boolean(pub.isDead || quotaStatus === "account_dead");
+      let lastLoginStatus = pub.lastLoginStatus || "logged_out";
+      const hasOpenLoginWin = this.loginBrowsers.has(pub.id);
 
-      if (quotaStatus === "quota_exhausted") {
+      if (quotaStatus === "quota_exhausted" && !isDead) {
         const resetMs = this._getAccountResetMs(acc);
         if (resetMs > nowMs) {
           quotaRemainingMs = resetMs - nowMs;
@@ -1558,34 +1684,81 @@ class MusePainEngine {
         }
       }
 
-      // Check if hatch_sess cookie expiration timestamp has passed
+      // Check if hatch_sess cookie expiration timestamp has passed or session was auto-logged-out
       const sessExpSec = Number(cookies_exp?.hatch_sess) || 0;
       const hasSessCookie = !!(cookies && cookies.hatch_sess);
-      if (pub.lastLoginStatus === "logged_in" && !hasSessCookie) {
-        quotaStatus = "token_expired";
-        quotaMessage = "Thiếu Token phiên đăng nhập";
-      } else if (sessExpSec > 0 && sessExpSec * 1000 < nowMs) {
-        quotaStatus = "token_expired";
-        quotaMessage = "Token đã hết hạn — Cần đăng nhập lại";
+      const hadLoggedIn = Boolean(
+        pub.hadLoggedIn ||
+          isDead ||
+          lastLoginStatus === "logged_in" ||
+          pub.accountName ||
+          pub.vmId ||
+          pub.savedAccountId ||
+          Number(pub.successCount) > 0 ||
+          hasSessCookie
+      );
+
+      if (!hasOpenLoginWin && lastLoginStatus !== "checking") {
+        if (hadLoggedIn && (!hasSessCookie || (sessExpSec > 0 && sessExpSec * 1000 < nowMs) || quotaStatus === "token_expired")) {
+          isDead = true;
+          quotaStatus = "account_dead";
+          lastLoginStatus = "logged_out";
+          quotaMessage =
+            sessExpSec > 0 && sessExpSec * 1000 < nowMs
+              ? "TK Die — Phiên đăng nhập đã hết hạn / bị đăng xuất"
+              : quotaMessage && quotaMessage.startsWith("TK Die")
+                ? quotaMessage
+                : "TK Die — Tài khoản đã bị tự động đăng xuất khỏi Muse.ai";
+          if (!acc.isDead || acc.quotaStatus !== "account_dead" || acc.lastLoginStatus !== "logged_out") {
+            acc.hadLoggedIn = true;
+            acc.isDead = true;
+            acc.quotaStatus = "account_dead";
+            acc.lastLoginStatus = "logged_out";
+            acc.quotaMessage = quotaMessage;
+            acc.lastErrorNote = acc.lastErrorNote || quotaMessage;
+            needsSave = true;
+          }
+        } else if (isDead) {
+          quotaStatus = "account_dead";
+          lastLoginStatus = "logged_out";
+          quotaMessage = quotaMessage || "TK Die — Tài khoản đã bị tự động đăng xuất khỏi Muse.ai";
+        }
       }
 
       const cooldownUntil = this.accountQuotaCooldownUntil.get(pub.id) || 0;
-      if (cooldownUntil > nowMs && quotaStatus === "ok") {
+      if (!isDead && cooldownUntil > nowMs && quotaStatus === "ok") {
         quotaStatus = "quota_exhausted";
         quotaRemainingMs = cooldownUntil - nowMs;
         quotaResetAt = new Date(cooldownUntil).toISOString();
         quotaMessage = quotaMessage || "Hết lượt tạo video (Hết Quota)";
       }
 
+      const idKey = String(pub.vmId || pub.savedAccountId || "").trim();
+      const dupGroup = idKey ? identityGroups.get(idKey) : null;
+      const isDuplicateAccount = Boolean(dupGroup && dupGroup.length > 1);
+      const otherSlots = isDuplicateAccount
+        ? dupGroup.filter((x) => x.id !== pub.id).map((x) => `#${x.slotNum}`)
+        : [];
+      const duplicateSlotLabel = isDuplicateAccount ? `Trùng TK (Ô ${otherSlots.join(", ")})` : null;
+
+      const lockKey = idKey || pub.id;
       return {
         ...pub,
         provider: "muse",
+        slotNumber: slotIdx + 1,
+        hadLoggedIn,
+        isDead,
+        lastLoginStatus,
         quotaStatus,
         quotaType,
         quotaMessage,
         quotaResetAt,
         quotaRemainingMs,
-        activeTaskCount: this.accountActiveCounts.get(pub.id) || 0
+        isDuplicateAccount,
+        duplicateSlotLabel,
+        lastErrorNote: acc.lastErrorNote || null,
+        lastErrorAt: acc.lastErrorAt || null,
+        activeTaskCount: this.accountActiveCounts.get(lockKey) || this.accountActiveCounts.get(pub.id) || 0
       };
     });
 
@@ -1855,11 +2028,21 @@ class MusePainEngine {
               acc.vmId = newVmId;
             }
           } catch {}
+          acc.hadLoggedIn = true;
+          acc.isDead = false;
           acc.lastLoginStatus = "logged_in";
-          // Only clear quota_exhausted if the user switched to a DIFFERENT Muse account or if it was token_expired or reset time passed
+          // Only clear quota_exhausted if the user switched to a DIFFERENT Muse account or if it was dead/expired or reset time passed
           const switchedAccount = !!(prevVmId && newVmId && prevVmId !== newVmId);
-          if (acc.quotaStatus === "token_expired" || switchedAccount || !this._isAccountQuotaActive(acc)) {
+          if (
+            acc.quotaStatus === "token_expired" ||
+            acc.quotaStatus === "account_dead" ||
+            switchedAccount ||
+            !this._isAccountQuotaActive(acc)
+          ) {
             this._clearAccountQuota(acc);
+          } else {
+            acc.lastErrorNote = null;
+            acc.lastErrorAt = null;
           }
           acc.updatedAt = new Date().toISOString();
           this._saveAccounts();
@@ -1873,19 +2056,32 @@ class MusePainEngine {
     }
 
     // No open login browser
-    const hasEssential = ESSENTIAL_COOKIES.every((k) => !!acc.cookies?.[k]);
-    if (!hasEssential) {
+    if (acc.isDead || acc.quotaStatus === "account_dead") {
       acc.lastLoginStatus = "logged_out";
       this._saveAccounts();
       return "logged_out";
     }
+    const hasEssential = ESSENTIAL_COOKIES.every((k) => !!acc.cookies?.[k]);
+    if (!hasEssential) {
+      if (acc.hadLoggedIn || acc.accountName || acc.vmId || Number(acc.successCount) > 0) {
+        this._markAccountDead(acc, "Thiếu phiên đăng nhập (Bị tự động đăng xuất khỏi Muse.ai)");
+      } else {
+        acc.lastLoginStatus = "logged_out";
+        this._saveAccounts();
+      }
+      return "logged_out";
+    }
 
     if (acc.lastLoginStatus !== "logged_in") {
+      acc.hadLoggedIn = true;
       acc.lastLoginStatus = "logged_in";
       acc.updatedAt = new Date().toISOString();
       this._saveAccounts();
     }
-    this._renewAccountSessionSafe(acc).catch(() => {});
+    await this._renewAccountSessionSafe(acc).catch(() => {});
+    if (acc.isDead || acc.quotaStatus === "account_dead") {
+      return "logged_out";
+    }
     return "logged_in";
   }
 
@@ -1909,14 +2105,31 @@ class MusePainEngine {
               acc.vmId = newVmId;
             }
           } catch {}
+          acc.hadLoggedIn = true;
+          acc.isDead = false;
           acc.lastLoginStatus = "logged_in";
           const switchedAccount = !!(prevVmId && newVmId && prevVmId !== newVmId);
-          if (acc.quotaStatus === "token_expired" || switchedAccount || !this._isAccountQuotaActive(acc)) {
+          if (
+            acc.quotaStatus === "token_expired" ||
+            acc.quotaStatus === "account_dead" ||
+            switchedAccount ||
+            !this._isAccountQuotaActive(acc)
+          ) {
             this._clearAccountQuota(acc);
+          } else {
+            acc.lastErrorNote = null;
+            acc.lastErrorAt = null;
           }
           acc.updatedAt = new Date().toISOString();
           this._saveAccounts();
           await this._syncAccountProfileIdentity(acc, { force: true }).catch(() => {});
+        } else if (acc && acc.lastLoginStatus === "checking") {
+          acc.lastLoginStatus = "logged_out";
+          if (acc.hadLoggedIn || acc.isDead) {
+            acc.isDead = true;
+            acc.quotaStatus = "account_dead";
+          }
+          this._saveAccounts();
         }
       }
     } catch {}
@@ -3831,8 +4044,8 @@ class MusePainEngine {
               const bodyTxtEarly = await page
                 .evaluate(() => (document.body?.innerText || "").slice(0, 600).toLowerCase())
                 .catch(() => "");
-              if (/log in|sign in|create an account|đăng nhập/i.test(bodyTxtEarly)) {
-                const err = new Error(`Tài khoản ${account.name} đã bị đăng xuất khỏi Muse.ai. Vui lòng đăng nhập lại.`);
+              if (/log in|sign in|create an account|đăng nhập|account disabled|account suspended|checkpoint|your account has been locked/i.test(bodyTxtEarly)) {
+                const err = new Error(`Tài khoản ${account.name} đã bị tự động đăng xuất khỏi Muse.ai (TK Die).`);
                 err.isAuthError = true;
                 throw err;
               }
@@ -3844,8 +4057,8 @@ class MusePainEngine {
           const bodyTxt = await page
             .evaluate(() => (document.body?.innerText || "").slice(0, 1000).toLowerCase())
             .catch(() => "");
-          if (/log in|sign in|create an account|đăng nhập/i.test(bodyTxt)) {
-            const err = new Error(`Tài khoản ${account.name} đã bị đăng xuất khỏi Muse.ai. Vui lòng đăng nhập lại.`);
+          if (/log in|sign in|create an account|đăng nhập|account disabled|account suspended|checkpoint|your account has been locked/i.test(bodyTxt)) {
+            const err = new Error(`Tài khoản ${account.name} đã bị tự động đăng xuất khỏi Muse.ai (TK Die).`);
             err.isAuthError = true;
             throw err;
           }
@@ -3870,7 +4083,8 @@ class MusePainEngine {
         throw err;
       }
 
-      await this._withAccountSendLock(account.id, async () => {
+      const sendLockKey = String(account.vmId || account.savedAccountId || account.id).trim();
+      await this._withAccountSendLock(sendLockKey, async () => {
         if (this._isAccountQuotaActive(account)) {
           const err = new Error(`Tài khoản ${account.name} đang trong thời gian chờ reset lượt tạo video.`);
           err.isQuotaError = true;
@@ -4522,9 +4736,10 @@ class MusePainEngine {
 
           if (hardQuotaHit || agentQuotaHit) {
             const rawReply = (curTxt || fullReplyTxt).replace(/^Muse:\s*/i, "");
-            this._markAccountQuotaExhausted(account, rawReply);
+            const scNum = Number.isFinite(Number(sceneIndex)) ? Number(sceneIndex) + 1 : null;
+            this._markAccountQuotaExhausted(account, rawReply, Date.now(), scNum);
             const cleanMsg = stripBidiControls(rawReply).slice(0, 180);
-            const err = new Error(`Tài khoản ${account.name} đã hết lượt tạo video: ${cleanMsg}`);
+            const err = new Error(`Hết giới hạn tạo video 24h: ${cleanMsg}`);
             err.isQuotaError = true;
             err.alreadyMarkedQuota = true;
             err.isRetryableSideChat = true;
@@ -4615,7 +4830,8 @@ class MusePainEngine {
               const cleanMsg = stripBidiControls(curTxt.replace(/^Muse:\s*/i, "")).slice(0, 160);
               const realQuota = isQuotaExhaustedText(cleanMsg);
               if (realQuota) {
-                this._markAccountQuotaExhausted(account, cleanMsg);
+                const scNum = Number.isFinite(Number(sceneIndex)) ? Number(sceneIndex) + 1 : null;
+                this._markAccountQuotaExhausted(account, cleanMsg, Date.now(), scNum);
               } else if (!nudgedForVideoOnce && !REFUSAL_RE.test(cleanMsg)) {
                 // Self-healing in-thread nudge on warmed-up VM: force tool call instead of throwing away a healthy session!
                 nudgedForVideoOnce = true;
@@ -4925,18 +5141,38 @@ class MusePainEngine {
   }
 
   _pickCandidateAccounts(preferredAccountId, selectedAccountIds = [], sceneIndex = 0) {
-    const loggedIn = this.accounts.filter(
-      (a) => a.lastLoginStatus === "logged_in" && ESSENTIAL_COOKIES.every((k) => !!a.cookies?.[k])
-    );
-    const pool =
-      loggedIn.length > 0
-        ? loggedIn
-        : this.accounts.filter((a) => ESSENTIAL_COOKIES.every((k) => !!a.cookies?.[k]));
-    if (pool.length === 0) return [];
+    const isUsableCookies = (a) =>
+      !a.isDead &&
+      a.quotaStatus !== "account_dead" &&
+      a.quotaStatus !== "token_expired" &&
+      ESSENTIAL_COOKIES.every((k) => !!a.cookies?.[k]);
+
+    const loggedIn = this.accounts.filter((a) => a.lastLoginStatus === "logged_in" && isUsableCookies(a));
+    const rawPool = loggedIn.length > 0 ? loggedIn : this.accounts.filter(isUsableCookies);
+    if (rawPool.length === 0) return [];
+
+    // Deduplicate slots logged into the exact same Meta/Muse identity (vmId / savedAccountId)
+    // Prefer preferredAccountId or active slot so two duplicate profiles never collide on 1 cloud VM!
+    const dedupByIdentity = (arr) => {
+      const byKey = new Map();
+      for (const acc of arr) {
+        const key = String(acc.vmId || acc.savedAccountId || acc.id).trim();
+        const existing = byKey.get(key);
+        if (!existing) {
+          byKey.set(key, acc);
+        } else if (acc.id === preferredAccountId || (acc.active && existing.id !== preferredAccountId)) {
+          byKey.set(key, acc);
+        }
+      }
+      return Array.from(byKey.values());
+    };
+
+    const pool = dedupByIdentity(rawPool);
 
     let basePool = pool;
     if (Array.isArray(selectedAccountIds) && selectedAccountIds.length > 0) {
-      const selectedPool = pool.filter((a) => selectedAccountIds.includes(a.id));
+      const selectedRaw = rawPool.filter((a) => selectedAccountIds.includes(a.id));
+      const selectedPool = dedupByIdentity(selectedRaw);
       if (selectedPool.length > 0) {
         basePool = selectedPool;
       }
@@ -4946,7 +5182,18 @@ class MusePainEngine {
     const startIdx = Math.abs(Number(sceneIndex) || 0) % basePool.length;
     let rotated = [...basePool.slice(startIdx), ...basePool.slice(0, startIdx)];
     if (preferredAccountId) {
-      const pref = basePool.find((a) => a.id === preferredAccountId) || pool.find((a) => a.id === preferredAccountId);
+      let pref = basePool.find((a) => a.id === preferredAccountId) || pool.find((a) => a.id === preferredAccountId);
+      if (!pref) {
+        const prefRaw = rawPool.find((a) => a.id === preferredAccountId);
+        if (prefRaw) {
+          const prefIdentity = String(prefRaw.vmId || prefRaw.savedAccountId || "").trim();
+          if (prefIdentity) {
+            pref =
+              basePool.find((a) => String(a.vmId || a.savedAccountId || "").trim() === prefIdentity) ||
+              pool.find((a) => String(a.vmId || a.savedAccountId || "").trim() === prefIdentity);
+          }
+        }
+      }
       if (pref) {
         rotated = [pref, ...rotated.filter((a) => a.id !== pref.id)];
       }
@@ -4955,18 +5202,21 @@ class MusePainEngine {
 
     // Prioritize accounts not currently in quota cooldown or marked exhausted, sorted by active task count
     const getQuotaPenalty = (acc) => {
-      if (acc.quotaStatus === "token_expired") return 3;
+      if (acc.isDead || acc.quotaStatus === "account_dead" || acc.quotaStatus === "token_expired") return 3;
       if (this._isAccountQuotaActive(acc, now)) return 2;
       return 0;
+    };
+
+    const getActiveLoad = (acc) => {
+      const lockKey = String(acc.vmId || acc.savedAccountId || acc.id).trim();
+      return this.accountActiveCounts.get(lockKey) || this.accountActiveCounts.get(acc.id) || 0;
     };
 
     const compareAccounts = (a, b) => {
       const aPen = getQuotaPenalty(a);
       const bPen = getQuotaPenalty(b);
       if (aPen !== bPen) return aPen - bPen;
-      const aAct = this.accountActiveCounts.get(a.id) || 0;
-      const bAct = this.accountActiveCounts.get(b.id) || 0;
-      return aAct - bAct;
+      return getActiveLoad(a) - getActiveLoad(b);
     };
 
     // If a specific account was assigned 1-to-1 for this prompt and is healthy, lock it as primary (#0)
@@ -5012,11 +5262,16 @@ class MusePainEngine {
       sceneIndex ?? (sceneNumber ? sceneNumber - 1 : 0)
     );
     if (candidates.length === 0) {
+      const deadAccounts = this.accounts.filter((a) => a.isDead || a.quotaStatus === "account_dead");
+      const errText =
+        deadAccounts.length > 0
+          ? `Tất cả tài khoản Muse-Pain đã bị tự động đăng xuất (TK Die: ${deadAccounts.map((a) => a.accountName || a.name).join(", ")}). Vui lòng đăng nhập lại hoặc thêm tài khoản mới.`
+          : "Chưa có tài khoản Muse-Pain nào đăng nhập. Vui lòng vào mục Tài khoản -> Muse-Pain để đăng nhập.";
       sendEvent({
         step: "need_login",
         provider: "muse",
-        error: "Chưa có tài khoản Muse-Pain nào đăng nhập. Vui lòng vào mục Tài khoản -> Muse-Pain để đăng nhập.",
-        message: "Chưa có tài khoản Muse-Pain đăng nhập.",
+        error: errText,
+        message: errText,
         sceneIndex
       });
       return;
@@ -5082,17 +5337,25 @@ class MusePainEngine {
     let realExecCount = 0;
     const quotaExhaustedAccountIds = new Set(
       candidates
-        .filter((a) => a.quotaStatus === "token_expired" || this._isAccountQuotaActive(a, nowInit))
+        .filter(
+          (a) =>
+            a.isDead ||
+            a.quotaStatus === "account_dead" ||
+            a.quotaStatus === "token_expired" ||
+            this._isAccountQuotaActive(a, nowInit)
+        )
         .map((a) => a.id)
     );
     const triedAccountIds = new Set();
     let lastErr = null;
+    let lastFailedAccount = null;
+    const failedAttemptNotes = [];
 
     if (quotaExhaustedAccountIds.size === candidates.length) {
       let earliestAcc = null;
       let earliestMs = Infinity;
       for (const a of candidates) {
-        if (a.quotaStatus !== "token_expired") {
+        if (!a.isDead && a.quotaStatus !== "account_dead" && a.quotaStatus !== "token_expired") {
           const rMs = this._getAccountResetMs(a);
           if (rMs > nowInit && rMs < earliestMs) {
             earliestMs = rMs;
@@ -5107,11 +5370,18 @@ class MusePainEngine {
         const mm = String(dt.getMinutes()).padStart(2, "0");
         const dd = String(dt.getDate()).padStart(2, "0");
         const mo = String(dt.getMonth() + 1).padStart(2, "0");
-        throw new Error(
-          `Tất cả tài khoản Muse-Pain đang chọn đều đang hết lượt tạo video. Mở lại sớm nhất (${earliestAcc.name}) sau ${remainStr} (lúc ${hh}:${mm} ${dd}/${mo}).`
+        const earlyName = earliestAcc.accountName || earliestAcc.email || earliestAcc.name;
+        const errAll = new Error(
+          `[TK: ${earlyName}] Tất cả tài khoản Muse-Pain đang chọn đều đã hết lượt tạo video 24h. Mở lại sớm nhất (${earlyName}) sau ${remainStr} (lúc ${hh}:${mm} ${dd}/${mo}).`
         );
+        errAll.accountId = earliestAcc.id;
+        errAll.accountLabel = earlyName;
+        throw errAll;
       }
     }
+
+    const getLockKey = (acc) => String(acc.vmId || acc.savedAccountId || acc.id).trim();
+    const getActiveLoad = (acc) => this.accountActiveCounts.get(getLockKey(acc)) || 0;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) {
@@ -5123,6 +5393,8 @@ class MusePainEngine {
       const availableCandidates = candidates.filter(
         (a) =>
           !quotaExhaustedAccountIds.has(a.id) &&
+          !a.isDead &&
+          a.quotaStatus !== "account_dead" &&
           a.quotaStatus !== "token_expired" &&
           !this._isAccountQuotaActive(a)
       );
@@ -5132,26 +5404,41 @@ class MusePainEngine {
 
       const untriedSorted = availableCandidates
         .filter((a) => !triedAccountIds.has(a.id))
-        .sort((a, b) => (this.accountActiveCounts.get(a.id) || 0) - (this.accountActiveCounts.get(b.id) || 0));
-      const allSorted = [...availableCandidates].sort(
-        (a, b) => (this.accountActiveCounts.get(a.id) || 0) - (this.accountActiveCounts.get(b.id) || 0)
-      );
+        .sort((a, b) => getActiveLoad(a) - getActiveLoad(b));
+      const allSorted = [...availableCandidates].sort((a, b) => getActiveLoad(a) - getActiveLoad(b));
       // Preserve initial primary candidate on attempt 0 if it is untried; on failovers pick the least-loaded idle healthy account
       const account =
         attempt === 0 && availableCandidates[0] && !triedAccountIds.has(availableCandidates[0].id)
           ? availableCandidates[0]
           : untriedSorted[0] || allSorted[attempt % allSorted.length];
 
+      const accLabel = account.accountName || account.email || account.name;
+      const lockKey = getLockKey(account);
       triedAccountIds.add(account.id);
-      this.accountActiveCounts.set(account.id, (this.accountActiveCounts.get(account.id) || 0) + 1);
+      this.accountActiveCounts.set(lockKey, (this.accountActiveCounts.get(lockKey) || 0) + 1);
       this.accountLastUsed.set(account.id, Date.now());
+
+      sendEvent({
+        step: "generating",
+        progress: 8,
+        message: `[${accLabel}] Đang chuẩn bị phiên tạo video...`,
+        provider: "muse",
+        accountId: account.id,
+        accountLabel: accLabel,
+        sceneIndex
+      });
 
       try {
         // Pre-renew session and wake cloud VM via serialized 10-min cached HTTP call
         await this._renewAccountSessionSafe(account);
+        if (account.isDead || account.quotaStatus === "account_dead") {
+          const deadErr = new Error(account.quotaMessage || `Tài khoản ${accLabel} bị tự động đăng xuất (TK Die).`);
+          deadErr.isAuthError = true;
+          throw deadErr;
+        }
         realExecCount += 1;
 
-        const result = await this._withAccountTaskLock(account.id, () =>
+        const result = await this._withAccountTaskLock(lockKey, () =>
           this._runSingleSideChatAttempt({
             account,
             fullPrompt,
@@ -5169,16 +5456,20 @@ class MusePainEngine {
                 message,
                 provider: "muse",
                 accountId: account.id,
-                accountLabel: account.accountName || account.email || account.name,
+                accountLabel: accLabel,
                 sceneIndex
               });
             }
           })
         );
 
-        if (account.quotaStatus !== "ok" || account.quotaMessage || account.quotaResetAt) {
+        if (account.quotaStatus !== "ok" || account.quotaMessage || account.quotaResetAt || account.lastErrorNote) {
           this._clearAccountQuota(account);
         }
+        account.isDead = false;
+        account.hadLoggedIn = true;
+        account.lastErrorNote = null;
+        account.lastErrorAt = null;
         account.successCount = (Number(account.successCount) || 0) + 1;
         this._saveAccounts();
 
@@ -5226,30 +5517,59 @@ class MusePainEngine {
           throw err;
         }
         lastErr = err;
+        lastFailedAccount = account;
+
         if (err.isQuotaError || err.isAuthError) {
           quotaExhaustedAccountIds.add(account.id);
+          for (const sib of this._getSiblingSameIdentityAccounts(account)) {
+            quotaExhaustedAccountIds.add(sib.id);
+          }
           if (err.isQuotaError) {
             if (!err.alreadyMarkedQuota) {
-              this._markAccountQuotaExhausted(account, err.message || "Hết lượt tạo video (Hết Quota)");
+              this._markAccountQuotaExhausted(
+                account,
+                err.message || "Hết lượt tạo video (Hết Quota)",
+                Date.now(),
+                effectiveSceneNumber
+              );
             }
           } else if (err.isAuthError) {
-            account.quotaStatus = "token_expired";
-            account.quotaMessage = err.message || "Hết hạn Token — Cần đăng nhập lại";
-            account.lastLoginStatus = "logged_out";
-            this._saveAccounts();
+            this._markAccountDead(
+              account,
+              err.message || "Bị tự động đăng xuất khỏi Muse.ai",
+              effectiveSceneNumber
+            );
           }
+        } else {
+          this._recordAccountErrorNote(account, err.message || "Lỗi tạo video", effectiveSceneNumber);
         }
+
+        const shortReason = err.isAuthError
+          ? "TK Die (bị tự đăng xuất)"
+          : err.isQuotaError
+            ? "Hết lượt video 24h"
+            : err.isRefusalError
+              ? "Từ chối tạo cảnh này"
+              : stripBidiControls(String(err.message || "Lỗi tạm thời"))
+                  .replace(/^\[[^\]]+\]\s*/, "")
+                  .slice(0, 110);
+        failedAttemptNotes.push(`${accLabel}: ${shortReason}`);
 
         const remainingHealthy = candidates.filter(
           (a) =>
             !quotaExhaustedAccountIds.has(a.id) &&
+            !a.isDead &&
+            a.quotaStatus !== "account_dead" &&
             !this._isAccountQuotaActive(a) &&
             a.quotaStatus !== "token_expired"
         );
         const untriedHealthy = remainingHealthy
           .filter((a) => !triedAccountIds.has(a.id))
-          .sort((a, b) => (this.accountActiveCounts.get(a.id) || 0) - (this.accountActiveCounts.get(b.id) || 0));
-        if (remainingHealthy.length === 0 || (!err.isQuotaError && realExecCount >= maxRealExecRetries)) {
+          .sort((a, b) => getActiveLoad(a) - getActiveLoad(b));
+        if (
+          remainingHealthy.length === 0 ||
+          (!err.isQuotaError && !err.isAuthError && realExecCount >= maxRealExecRetries)
+        ) {
           break;
         }
         if (untriedHealthy.length === 0 && realExecCount >= 2) {
@@ -5258,46 +5578,70 @@ class MusePainEngine {
 
         if (attempt + 1 < maxAttempts) {
           const nextAcc = untriedHealthy[0] || remainingHealthy[0];
+          const nextLabel = nextAcc.accountName || nextAcc.email || nextAcc.name;
           const reasonTag = err.isQuotaError
-            ? "hết lượt"
+            ? "hết lượt 24h"
             : err.isAuthError
-              ? "hết token"
+              ? "TK Die (tự logout)"
               : err.isRefusalError
                 ? "từ chối cảnh"
                 : "lỗi tạm thời";
           sendEvent({
             step: "generating",
             progress: 12,
-            message: `[${account.name} ${reasonTag}] Tự động chuyển sang tài khoản ${nextAcc.name} (lần thử ${attempt + 2})...`,
+            message: `[TK: ${accLabel} — ${reasonTag}] Tự động chuyển sang TK ${nextLabel} (lần thử ${attempt + 2})...`,
             provider: "muse",
             accountId: nextAcc.id,
-            accountLabel: nextAcc.accountName || nextAcc.email || nextAcc.name,
+            accountLabel: nextLabel,
             sceneIndex
           });
           await sleep(1000, signal);
         }
       } finally {
-        const cur = this.accountActiveCounts.get(account.id) || 1;
-        if (cur <= 1) this.accountActiveCounts.delete(account.id);
-        else this.accountActiveCounts.set(account.id, cur - 1);
+        const cur = this.accountActiveCounts.get(lockKey) || 1;
+        if (cur <= 1) this.accountActiveCounts.delete(lockKey);
+        else this.accountActiveCounts.set(lockKey, cur - 1);
       }
     }
 
-    throw lastErr || new Error("Không tạo được video Muse-Pain. Vui lòng kiểm tra hạn mức tài khoản Muse.ai.");
+    const finalAccLabel = lastFailedAccount
+      ? lastFailedAccount.accountName || lastFailedAccount.email || lastFailedAccount.name
+      : "";
+    const rawFinalMsg = stripBidiControls(
+      String(lastErr?.message || "Không tạo được video Muse-Pain. Vui lòng kiểm tra hạn mức tài khoản Muse.ai.")
+    ).replace(new RegExp(`^\\[\\s*(?:TK:\\s*)?${(finalAccLabel || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\]\\s*`, "i"), "");
+
+    const trailNote =
+      failedAttemptNotes.length > 1
+        ? ` (Lịch sử thử TK: ${failedAttemptNotes.join(" -> ")})`
+        : "";
+    const formattedMsg = finalAccLabel
+      ? `[TK: ${finalAccLabel}] ${rawFinalMsg}${trailNote}`
+      : `${rawFinalMsg}${trailNote}`;
+
+    const finalError = new Error(formattedMsg);
+    if (lastFailedAccount) {
+      finalError.accountId = lastFailedAccount.id;
+      finalError.accountLabel = finalAccLabel;
+    }
+    throw finalError;
   }
 
   attachToExpress(app, { getCoreAccounts, getProjectVideosDir, registerProjectVideo, createSseSender }) {
-    // 1. Intercept JSON responses on /__browser/status and /__browser/accounts* to always include Grok + Veo3 + Muse-Pain accounts
+    // 1. Intercept JSON responses ONLY on /__browser/status and /__browser/accounts* (NEVER touch /__browser/gpt-accounts!)
     app.use("/__browser", (req, res, next) => {
+      const subPath = String(req.path || "").split("?")[0];
       const origJson = res.json.bind(res);
       res.json = (body) => {
         if (body && typeof body === "object") {
-          if (Array.isArray(body.accounts)) {
+          const isUnifiedAccountsRoute =
+            subPath === "/status" || subPath === "/accounts" || subPath.startsWith("/accounts/");
+          if (isUnifiedAccountsRoute && Array.isArray(body.accounts)) {
             const baseList = typeof getCoreAccounts === "function" ? getCoreAccounts() : body.accounts;
             const nonMuse = baseList.filter((a) => a.provider !== "muse");
             body.accounts = [...nonMuse, ...this.listPublicAccounts()];
           }
-          if (req.path === "/status" && !body.muse) {
+          if (subPath === "/status" && !body.muse) {
             body.muse = this.getProviderState();
           }
         }
@@ -5329,8 +5673,12 @@ class MusePainEngine {
       try {
         const acc = accountId ? this.getAccount(accountId) : this.getActiveAccount();
         if (acc) {
-          acc.lastLoginStatus = "logged_out";
-          this._saveAccounts();
+          if (acc.hadLoggedIn || acc.accountName || acc.vmId || Number(acc.successCount) > 0) {
+            this._markAccountDead(acc, "Tài khoản bị tự động đăng xuất khỏi phiên");
+          } else {
+            acc.lastLoginStatus = "logged_out";
+            this._saveAccounts();
+          }
         }
         return res.json({ ok: true, account: acc, accounts: this.listPublicAccounts() });
       } catch (err) {
@@ -5342,6 +5690,9 @@ class MusePainEngine {
     app.post("/__browser/accounts/reset-all-quota", (req, res) => {
       try {
         for (const acc of this.accounts) {
+          if (acc.isDead || acc.quotaStatus === "account_dead") {
+            continue;
+          }
           if (acc.lastLoginStatus === "logged_in" || acc.quotaStatus === "quota_exhausted") {
             this._clearAccountQuota(acc);
           } else {
@@ -6148,6 +6499,8 @@ class MusePainEngine {
           });
         } catch (err) {
           taskState.updatedAt = Date.now();
+          if (err.accountId) taskState.accountId = err.accountId;
+          if (err.accountLabel) taskState.accountLabel = err.accountLabel;
           if (err.name === "AbortError" || abortController.signal.aborted) {
             taskState.status = "idle";
             taskState.progress = 0;
@@ -6156,7 +6509,11 @@ class MusePainEngine {
           } else {
             taskState.status = "failed";
             taskState.progress = 0;
-            taskState.error = err.message || "Lỗi tạo video Muse-Pain";
+            const rawErr = err.message || "Lỗi tạo video Muse-Pain";
+            taskState.error =
+              taskState.accountLabel && !/^\[TK:\s*/i.test(rawErr)
+                ? `[TK: ${taskState.accountLabel}] ${rawErr}`
+                : rawErr;
             taskState.message = taskState.error;
           }
         } finally {
@@ -6295,4 +6652,9 @@ class MusePainEngine {
   }
 }
 
-module.exports = { MusePainEngine };
+module.exports = {
+  MusePainEngine,
+  isQuotaExhaustedText,
+  isHardSystemQuotaText,
+  parseMuseQuotaReset
+};
