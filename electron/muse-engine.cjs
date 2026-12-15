@@ -6649,6 +6649,15 @@ class MusePainEngine {
         res.end();
       }
     });
+
+    // 8. Attach Authorized-User PAIN-AiO MCP Bridge (Documentary & Envato Source Supplement Pipeline)
+    try {
+      const { PainMcpBridge } = require("./pain-mcp-bridge.cjs");
+      this.mcpBridge = new PainMcpBridge({ museEngine: this, userDataDir: this.userDataDir });
+      this.mcpBridge.attachRoutes(app);
+    } catch (mcpErr) {
+      console.error("[PainMcpBridge] init error:", mcpErr);
+    }
   }
 }
 
